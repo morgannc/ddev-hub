@@ -17,6 +17,7 @@ import math
 import os
 import shutil
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -161,6 +162,9 @@ def _labels(value: object) -> Mapping[str, str]:
 class DockerSdkMetricsCollector:
     """Read one-shot stats for running DDEV containers through the Docker SDK."""
 
+    def __init__(self, max_concurrency: int = 6) -> None:
+        self._max_concurrency = max(1, max_concurrency)
+
     def collect(self) -> list[ContainerMetrics]:
         try:
             import docker
@@ -175,19 +179,21 @@ class DockerSdkMetricsCollector:
             return []
 
         try:
-            containers = client.containers.list(
-                all=False,
-                filters={"label": DDEV_PLATFORM_FILTER},
-            )
+            try:
+                containers = client.containers.list(
+                    all=False,
+                    filters={"label": DDEV_PLATFORM_FILTER},
+                )
+            except Exception as exc:
+                logger.warning("docker metrics listing failed (%s)", type(exc).__name__)
+                return []
+
             collected: list[ContainerMetrics] = []
-            for container in containers:
-                metrics = self._collect_one(container)
-                if metrics is not None:
-                    collected.append(metrics)
+            with ThreadPoolExecutor(max_workers=self._max_concurrency) as executor:
+                for metrics in executor.map(self._collect_one, containers):
+                    if metrics is not None:
+                        collected.append(metrics)
             return collected
-        except Exception as exc:
-            logger.warning("docker metrics listing failed (%s)", type(exc).__name__)
-            return []
         finally:
             with suppress(Exception):
                 client.close()

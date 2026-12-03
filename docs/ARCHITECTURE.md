@@ -51,11 +51,14 @@ ddev-router (wildcard TLS)
 [web] nginx: serves web/dist, proxies /api → 127.0.0.1:8088, IP filtering, X-Real-IP
   ▼
 [web] FastAPI hub_web
-  ├─ reads: memory (project state, 15 min ring buffers) — no agent call
+  ├─ reads: memory (project state, 15 min ring buffers) — no agent call per request
+  │     periodic authoritative re-list heals events lost around startup
   └─ actions: job in database → worker → httpx Unix socket transport
        │ POST /v1/projects/{name}/start|stop|restart  (X-Hub-Agent-Token)
        ▼
 [hub-agent] FastAPI on /run/hub/agent.sock
+  ├─ initial discovery: registry + one Docker listing → skeleton published
+  │     then static config, then a describe warm-up (bounded, progressive)
   ├─ name validation + registry + allowed_projects + self
   ├─ asyncio.create_subprocess_exec(["ddev", "start"], cwd=approot)
   ├─ Docker SDK (state/stats/events)
@@ -168,12 +171,12 @@ Queue persisted in the database, pool of `HUB_JOB_CONCURRENCY` workers, one job 
 |---|---|
 | `registry.py` | Parses `project_list.yaml` (map `name -> {approot, ...}`), watches the file with `watchfiles` and a debounce, and falls back to `ddev list -j` if the registry is unreadable. Validates `outside_root` and exposes a snapshot to the rest of the agent. |
 | `docker_state.py` | Correlates DDEV containers (labels `com.ddev.platform`, `com.ddev.site-name`, `com.ddev.approot`, `com.docker.compose.service`) and computes `running`, `stopped`, `degraded`, `starting`, `stopping`, `missing`. |
-| `docker_events.py` | Listens to Docker events filtered on the DDEV label and triggers an immediate state update and a `project.updated`. |
-| `metrics.py` | Aggregates stats per container and per project, and reads host metrics via psutil (`PROCFS_PATH=/host/proc`) and `statvfs` on `/hostfs` and the `HUB_DISK_MOUNTS` paths. |
-| `enrich.py` | Out-of-request enrichment: `ddev describe -j`, `.ddev/config.yaml`, CMS versions (`composer.lock`, `wp-includes/version.php`), `.git/HEAD` branch. |
-| `sizes.py` | Directory sizes in **pure Python** (`os.scandir`, no `du` or shell), without following symbolic links, with at most `MAX_CONCURRENT_SIZES = 2` concurrent scans and a 30 min TTL. |
-| `state.py` | `AgentState`: project snapshot, event application, registry/Docker/enrichment/sizes merge, per-project lock and publication on the `EventBus`. |
-| `runtime.py` | Lifecycle orchestration: start/stop of the registry, metrics, Docker events, enrichment and sizes loops; clean shutdown. |
+| `docker_events.py` | Listens to Docker events filtered on the DDEV label and coalesces bursts per site over a ~400 ms quiet window (last event wins), then triggers a state update and a targeted `project.updated`. |
+| `metrics.py` | Aggregates stats per container and per project, and reads host metrics via psutil (`PROCFS_PATH=/host/proc`) and `statvfs` on `/hostfs` and the `HUB_DISK_MOUNTS` paths. Running-container stats are collected with a bounded thread pool (default 6 workers), not sequentially. |
+| `enrich.py` | Out-of-request enrichment: `ddev describe -j`, `.ddev/config.yaml`, CMS versions (`composer.lock`, `wp-includes/version.php`), `.git/HEAD` branch and last commit. CMS/git reads are cached per project by a `(path, mtime_ns, size)` signature with a 600 s TTL; `include_describe=False` skips the subprocess and reuses cached describe fields or config. |
+| `sizes.py` | Directory sizes in **pure Python** (`os.scandir`, no `du` or shell), without following symbolic links, with at most `MAX_CONCURRENT_SIZES = 2` concurrent scans and a 30 min TTL. The first tick is delayed by `HUB_STARTUP_SIZES_DELAY` and each tick measures at most `HUB_SIZES_PER_TICK` projects. |
+| `state.py` | `AgentState`: project snapshot, event application, registry/Docker/enrichment/sizes merge, per-project lock and publication on the `EventBus`. The skeleton is published before enrichment, which runs with bounded concurrency and publishes one `project.updated` per changed project. |
+| `runtime.py` | Lifecycle orchestration: three-phase initial discovery (skeleton, static config, describe warm-up) before the readiness gate, then the registry, metrics, Docker events, enrichment and sizes loops; clean shutdown. |
 | `ddev_runner.py` | Runs `ddev start/stop/restart/logs` with `asyncio.create_subprocess_exec`, an argument list, `cwd=approot`, a 10 min timeout, SIGTERM then SIGKILL after 10 s, and an NDJSON `line`/`exit` stream. |
 | `security.py` | Name validation, `ddev-hub`/`DDEV_SITENAME` refusal, `HUB_AGENT_ALLOWED_PROJECTS` check, `X-Hub-Agent-Token` verification. |
 | `events.py` | Event bus and `GET /v1/events` stream (NDJSON) with heartbeat. |
@@ -188,7 +191,7 @@ The route list is closed; any other route returns 404.
 |---|---|
 | `auth.py` | argon2id hashing, password validation, session creation/resolution/revocation (SHA-256 hashed token, sliding TTL), double-submit CSRF. |
 | `dependencies.py` | FastAPI dependencies: current user, optional user, `require_admin`, `require_permission`, client IP from `X-Real-IP`, attempt limiter. |
-| `state.py` | In-memory project state and metric ring buffers (15 min), agent stream subscription, SSE fan-out and `Last-Event-ID` replay, filtering of excluded projects and `self`. |
+| `state.py` | In-memory project state and metric ring buffers (15 min), agent stream subscription, SSE fan-out and `Last-Event-ID` replay, filtering of excluded projects and `self`. A periodic authoritative re-list (default every 30 s, first one after 1 s when the initial list is empty) heals events lost around startup; cache mutations use a lock plus a revision overlay, and the public API is unchanged. |
 | `jobs.py` | Queue persisted in the database, `HUB_JOB_CONCURRENCY` pool, one job per project, writing `data/jobs/<id>.log`, cancellation, recovery of `running` jobs to `failed/interrupted` at startup. |
 | `routes/` | `auth`, `users`, `audit`, `jobs`, `projects`, `dashboard`, `settings`, `profile`, `system` and `events`. `projects` also carries the SSE logs and metadata; `system` carries `GET /api/system/info` and the admin OpenAPI. |
 | `agent_client.py` | httpx transport over a Unix socket with token, agent error handling (`502` on the web side) and reconnection. |
@@ -240,8 +243,23 @@ The Vite daemon is active only when `HUB_DEV=1`.
   `allow/deny` list generated by `.ddev/web-entrypoint.d/hub-allowlist.sh`
   for browser traffic; `HUB_AGENT_ALLOWED_PROJECTS` restricts agent actions.
   Do not confuse the two.
+- **Startup ordering**: the agent publishes a skeleton (registry + one Docker
+  container listing, no stats, no describe) and only then marks itself ready, so
+  the background loops start after the project list exists. A static-config pass
+  and a describe warm-up fill descriptions, URLs and services progressively via
+  `project.updated`.
+- **Enrichment cache and concurrency**: CMS/git reads are cached per project by a
+  `(path, mtime_ns, size)` signature over the relevant files, with a 600 s TTL
+  safety net. Enrichment is bounded by `HUB_ENRICH_CONCURRENCY` (default 6), and
+  a lightweight pass never wipes previously enriched fields.
+- **Docker events**: bursts are coalesced per site over a ~400 ms quiet window
+  (last event wins), so a `ddev start` does not trigger a full refresh per
+  container event; the refresh can target only the affected project.
 - **Sizes**: the agent does not run `du`. `sizes.py` performs a bounded Python
-  scan, without a shell, with two concurrent scans and a 30 min TTL.
+  scan, without a shell, with two concurrent scans and a 30 min TTL. The first
+  tick is delayed by `HUB_STARTUP_SIZES_DELAY` (default 60 s) and each 60 s tick
+  measures at most `HUB_SIZES_PER_TICK` projects (default 8), so sizes fill in
+  progressively on a large host.
 - **`hub-domain`**: writes go to the gitignored `.ddev/config.local.yaml` file,
   never to `.ddev/.env` or `config.yaml`.
 

@@ -130,9 +130,9 @@ Notes:
   `outside_root` and outside the allowlist; the service is validated and the logs are followed.
 - `POST /v1/rescan`: reloads the host registry and recomputes project status from Docker. It is a
   lightweight pass: Docker `stats` and `ddev describe` stay on the background loops, so the call
-  answers quickly on a host with many projects. Newly discovered projects are announced
-  immediately and enriched by the next background tick. Returns the number of known projects
-  after refresh.
+  answers quickly on a host with many projects. The startup skeleton is already published, and
+  newly discovered projects are announced immediately and enriched by the next background tick.
+  Returns the number of known projects after refresh.
 - Streams (`actions`, `logs`, `events`) respond with
   `Content-Type: application/x-ndjson`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 
@@ -401,11 +401,19 @@ Examples:
 - `metrics.host`: loop every 2 s (psutil on `/host/proc`, `statvfs` on `/hostfs` and
   `HUB_DISK_MOUNTS`).
 - `metrics.projects`: loop every 5 s (Docker API `stats`, aggregated per project).
+  Running-container stats are read with a bounded thread pool (default 6 workers), and
+  Docker stats are not collected by the initial discovery pass.
 - `heartbeat`: loop every 15 s.
 - `ddev describe`: loop every 60 s; the service keeps a **600 s TTL** per project and
-  is forced on discovery and on every status change.
+  is forced on discovery and on every status change. Descriptions are warmed after the
+  skeleton is published, with bounded concurrency (`HUB_ENRICH_CONCURRENCY`, default 6).
 - Directory sizes: loop every 60 s; **1800 s TTL** (actual scan about every
-  30 min), at most 2 concurrent scans.
+  30 min), at most 2 concurrent scans. The first tick is delayed by
+  `HUB_STARTUP_SIZES_DELAY` (default 60 s) and each tick measures at most
+  `HUB_SIZES_PER_TICK` projects (default 8).
+- Docker event bursts are coalesced per site: at most one dispatch per site per
+  ~400 ms quiet window (last event wins), so a `ddev start` does not trigger one
+  refresh per container event.
 
 ### 6.3 Per-subscriber queue
 
@@ -487,7 +495,7 @@ ddev exec -s hub-agent -- bash -lc \
     -H "X-Hub-Agent-Token: $(cat /run/hub/token)" \
     http://localhost/v1/projects/hub-e2e'
 
-# Rescan (registry reload + describe)
+# Rescan (registry reload + lightweight status pass)
 ddev exec -s hub-agent -- bash -lc \
   'curl -fsS -X POST --unix-socket /run/hub/agent.sock \
     -H "X-Hub-Agent-Token: $(cat /run/hub/token)" \
@@ -563,9 +571,18 @@ ddev exec -s hub-agent -- bash -lc \
   not all of its descendants. A Docker operation already sent to the daemon may therefore
   continue daemon-side after a timeout.
 - **Disk size**: Python scan without following symbolic links, unreadable entries
-  ignored; 1800 s TTL, 2 concurrent scans. The value may therefore be slightly stale.
+  ignored; 1800 s TTL, 2 concurrent scans. The first tick is delayed
+  (`HUB_STARTUP_SIZES_DELAY`, default 60 s) and at most `HUB_SIZES_PER_TICK` projects
+  (default 8) are measured per tick, so first values arrive progressively on a large
+  host. The value may therefore be slightly stale.
 - **`ddev describe`**: 600 s TTL and refresh every 60 s; for a stopped project,
-  only static information (`.ddev/config.yaml`, CMS, git) is available.
+  only static information (`.ddev/config.yaml`, CMS, git) is available. Running
+  projects are described shortly after the startup skeleton is published, so URLs,
+  services and ports may stay empty for a moment.
+- **Web-side reconciliation**: the agent replays no history, so the web backend
+  periodically re-lists projects (default every 30 s, with a first pass 1 s after an
+  empty initial list) to heal events lost between the initial `GET /v1/projects` and
+  the SSE subscription. The route list and schemas are unchanged.
 - **This machine's allowlist**: `HUB_AGENT_ALLOWED_PROJECTS=hub-e2e` in `.ddev/.env`. Only
   actions on `hub-e2e` are allowed; all others return 403.
 - **`self`**: `ddev-hub` appears in `/v1/projects` (`self: true`); it is up to the web to hide it.

@@ -44,6 +44,42 @@ def _parse_allowed_projects(raw: str) -> frozenset[str] | None:
     return frozenset(names) if names else None
 
 
+def _parse_int(raw: str | None, default: int) -> int:
+    """Parse an integer, falling back to ``default`` when invalid."""
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_int_in_range(
+    raw: str | None,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Parse and clamp an integer to ``minimum``/``maximum``."""
+    value = _parse_int(raw, default)
+    if value < minimum:
+        value = minimum
+    if maximum is not None and value > maximum:
+        value = maximum
+    return value
+
+
+def _parse_float(raw: str | None, default: float) -> float:
+    """Parse a float, falling back to ``default`` when invalid."""
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass(frozen=True, slots=True)
 class AgentSettings:
     """Immutable agent configuration resolved once at startup."""
@@ -61,6 +97,9 @@ class AgentSettings:
     action_timeout_seconds: float = 600.0
     logs_tail_max: int = 1000
     host_config_dir: Path = DEFAULT_HOST_CONFIG_DIR
+    enrich_concurrency: int = 6
+    startup_sizes_delay: float = 60.0
+    sizes_per_tick: int = 8
 
     @property
     def registry_file(self) -> Path:
@@ -85,4 +124,19 @@ class AgentSettings:
             allowed_projects=_parse_allowed_projects(env.get("HUB_AGENT_ALLOWED_PROJECTS", "")),
             ddev_binary=env.get("DDEV_BINARY", DEFAULT_DDEV_BINARY),
             host_config_dir=Path(env.get("HUB_HOST_CONFIG_DIR", str(DEFAULT_HOST_CONFIG_DIR))),
+            enrich_concurrency=_parse_int_in_range(
+                env.get("HUB_ENRICH_CONCURRENCY"),
+                6,
+                minimum=1,
+                maximum=16,
+            ),
+            startup_sizes_delay=max(
+                0.0,
+                _parse_float(env.get("HUB_STARTUP_SIZES_DELAY"), 60.0),
+            ),
+            sizes_per_tick=_parse_int_in_range(
+                env.get("HUB_SIZES_PER_TICK"),
+                8,
+                minimum=1,
+            ),
         )

@@ -8,7 +8,7 @@ times before ``stop()``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -77,7 +77,7 @@ class FakeRegistry:
 class FakeState:
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
-        self.refresh_calls: list[bool] = []
+        self.refresh_calls: list[dict[str, object]] = []
         self.host_metrics: list[HostMetrics] = []
         self.project_metrics: list[dict[str, ProjectMetrics]] = []
         self.size_updates: list[dict[str, SizeInfo]] = []
@@ -107,8 +107,21 @@ class FakeState:
         *,
         force_describe: bool = False,
         include_metrics: bool = True,
+        include_enrichment: bool = True,
+        include_describe: bool = True,
+        refresh_files: bool = False,
+        names: Collection[str] | None = None,
     ) -> list[ProjectState]:
-        self.refresh_calls.append(force_describe)
+        self.refresh_calls.append(
+            {
+                "force_describe": force_describe,
+                "include_metrics": include_metrics,
+                "include_enrichment": include_enrichment,
+                "include_describe": include_describe,
+                "refresh_files": refresh_files,
+                "names": names,
+            }
+        )
         return []
 
     async def on_registry_change(self, snapshot: Mapping[str, RegistryEntry]) -> None:
@@ -158,6 +171,7 @@ class FakeMetrics:
 class FakeSizes:
     def __init__(self) -> None:
         self.calls = 0
+        self.limits: list[int | None] = []
 
     def should_refresh(self, name: str) -> bool:
         _ = name
@@ -168,9 +182,11 @@ class FakeSizes:
         registry: Mapping[str, RegistryEntry],
         *,
         force: bool = False,
+        limit: int | None = None,
     ) -> Mapping[str, SizeInfo]:
         _ = force
         self.calls += 1
+        self.limits.append(limit)
         return {
             name: SizeInfo(name=name, bytes=128, label="128 B", computed_at=0.0)
             for name in registry
@@ -238,7 +254,11 @@ async def test_start_runs_every_loop_and_stop_cleans_up() -> None:
     assert state.host_metrics
     assert state.project_metrics
     assert state.size_updates
-    assert True in state.refresh_calls
+    assert any(
+        call["include_describe"] is True and call["include_enrichment"] is True
+        for call in state.refresh_calls
+    )
+    assert all(call["include_metrics"] is False for call in state.refresh_calls)
     assert state.heartbeats >= 1
 
     assert registry.stopped == 1
@@ -286,3 +306,147 @@ def test_build_default_runtime_shares_the_state_components() -> None:
 
     assert runtime.registry is state.registry
     assert runtime.state.event_bus is state.event_bus
+
+
+class GatedSkeletonState(FakeState):
+    def __init__(self, bus: EventBus, gate: asyncio.Event) -> None:
+        super().__init__(bus)
+        self.gate = gate
+        self.skeleton_entered = asyncio.Event()
+        self._skeleton_gated = False
+
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+        include_enrichment: bool = True,
+        include_describe: bool = True,
+        refresh_files: bool = False,
+        names: Collection[str] | None = None,
+    ) -> list[ProjectState]:
+        calls = await super().refresh(
+            force_describe=force_describe,
+            include_metrics=include_metrics,
+            include_enrichment=include_enrichment,
+            include_describe=include_describe,
+            refresh_files=refresh_files,
+            names=names,
+        )
+        if not include_metrics and not include_enrichment and not self._skeleton_gated:
+            self._skeleton_gated = True
+            self.skeleton_entered.set()
+            await self.gate.wait()
+        return calls
+
+
+async def test_loops_wait_for_the_skeleton_before_running() -> None:
+    gate = asyncio.Event()
+    registry = FakeRegistry({"alpha": make_entry("alpha")})
+    state = GatedSkeletonState(EventBus(), gate)
+    metrics = FakeMetrics()
+    sizes = FakeSizes()
+    watcher = FakeWatcher()
+    runtime = AgentRuntime(
+        AgentSettings(),
+        state,
+        registry,
+        metrics,
+        sizes,
+        docker_watcher=watcher,
+        host_interval=INTERVAL,
+        projects_interval=INTERVAL,
+        describe_interval=INTERVAL,
+        sizes_interval=INTERVAL,
+        heartbeat_interval=INTERVAL,
+    )
+
+    await runtime.start()
+    await asyncio.wait_for(state.skeleton_entered.wait(), 1.0)
+
+    assert not runtime._ready.is_set()
+    assert metrics.host_calls == 0
+    assert metrics.project_calls == 0
+    assert sizes.calls == 0
+    assert state.heartbeats == 0
+
+    gate.set()
+    await asyncio.sleep(SETTLE)
+
+    assert runtime._ready.is_set()
+    assert metrics.host_calls >= 1
+    assert state.heartbeats >= 1
+    await runtime.stop()
+
+
+async def test_sizes_loop_passes_the_configured_limit() -> None:
+    runtime, _state, _registry, _metrics, sizes, _watcher = build_runtime()
+
+    await runtime.start()
+    await asyncio.sleep(SETTLE)
+    await runtime.stop()
+
+    assert sizes.limits
+    assert all(limit == AgentSettings().sizes_per_tick for limit in sizes.limits)
+
+
+async def test_initial_delays_postpone_the_warm_loops() -> None:
+    delay = 0.15
+    registry = FakeRegistry({"alpha": make_entry("alpha")})
+    state = FakeState(EventBus())
+    metrics = FakeMetrics()
+    sizes = FakeSizes()
+    watcher = FakeWatcher()
+    runtime = AgentRuntime(
+        AgentSettings(),
+        state,
+        registry,
+        metrics,
+        sizes,
+        docker_watcher=watcher,
+        host_interval=INTERVAL,
+        projects_interval=INTERVAL,
+        describe_interval=INTERVAL,
+        sizes_interval=INTERVAL,
+        heartbeat_interval=INTERVAL,
+        startup_projects_delay=delay,
+        startup_describe_delay=delay,
+        startup_sizes_delay=delay,
+    )
+
+    await runtime.start()
+    await asyncio.sleep(0.05)
+    assert runtime._ready.is_set()
+    initial_calls = len(state.refresh_calls)
+    assert sizes.calls == 0
+    assert metrics.project_calls == 0
+
+    await asyncio.sleep(0.05)
+    assert len(state.refresh_calls) == initial_calls
+    assert sizes.calls == 0
+
+    await asyncio.sleep(delay)
+    assert sizes.calls >= 1
+    assert metrics.project_calls >= 1
+    assert len(state.refresh_calls) > initial_calls
+    await runtime.stop()
+
+
+async def test_startup_uses_a_skeleton_pass_without_metrics() -> None:
+    runtime, state, _registry, _metrics, _sizes, _watcher = build_runtime()
+
+    await runtime.start()
+    await asyncio.sleep(SETTLE)
+    await runtime.stop()
+
+    skeleton = [call for call in state.refresh_calls if call["include_enrichment"] is False]
+    static = [
+        call
+        for call in state.refresh_calls
+        if call["include_enrichment"] is True and call["include_describe"] is False
+    ]
+    assert len(skeleton) == 1
+    assert skeleton[0]["include_metrics"] is False
+    assert skeleton[0]["force_describe"] is False
+    assert static
+    assert all(call["include_metrics"] is False for call in state.refresh_calls)

@@ -41,6 +41,24 @@ ddev exec -s hub-agent -- sh -lc 'curl -s -o /dev/null -w "%{http_code}\n" --uni
 
 The last check must print `401`.
 
+The startup-performance behaviour is covered by focused regression tests: the
+skeleton is published before enrichment and the loops wait for it
+(`test_startup_uses_a_skeleton_pass_without_metrics`,
+`test_loops_wait_for_the_skeleton_before_running`,
+`test_skeleton_publishes_added_before_enrichment_without_metrics`), enrichment
+concurrency is bounded (`test_enrichment_is_bounded_by_concurrency`), the
+filesystem cache invalidates on signature change and TTL
+(`test_mtime_change_invalidates_cache`,
+`test_ttl_expiry_rereads_identical_signature`,
+`test_refresh_files_bypasses_valid_cache`), Docker stats are collected in
+parallel (`test_docker_collector_parallelizes_stats_and_isolates_failures`),
+event bursts coalesce (`test_rapid_events_for_one_site_coalesce_to_last`,
+`test_rapid_events_for_two_sites_dispatch_once_each`), sizes respect the
+per-tick limit (`test_refresh_limit_bounds_computation_and_later_ticks`,
+`test_sizes_loop_passes_the_configured_limit`), and the backend heals startup
+races (`test_reconcile_discovers_project_created_before_subscription`,
+`test_event_during_reconcile_is_not_lost`).
+
 ## 2. Playwright E2E tests
 
 Prerequisites:
@@ -165,6 +183,12 @@ shown with the `outside_root` warning and without action buttons.
   registry. If the delay expires, check `ddev hub-status`, inspect the agent
   logs, then rerun `ddev hub-e2e-setup`. Do not bypass the wait by changing the
   allowlist.
+- **Slow first details.** The project list is published before descriptions and
+  sizes, so empty URLs or disk values right after startup are expected. Check
+  `HUB_ENRICH_CONCURRENCY`, `HUB_STARTUP_SIZES_DELAY` and `HUB_SIZES_PER_TICK`
+  in `.ddev/.env` and the agent logs; lower values reduce host load but spread
+  the details over more ticks. Sizes fill in progressively over several minutes
+  on a large registry.
 - **E2E refuses to start.** Check the exact line
   `HUB_AGENT_ALLOWED_PROJECTS=hub-e2e` in `.ddev/.env`, the presence of the admin
   account and the `agent: ok` state. The runner never displays the token or the

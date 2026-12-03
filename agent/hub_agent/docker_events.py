@@ -9,6 +9,11 @@ background thread so unit tests never load it: inject a fake
 
 The watcher never lets an error escape: a broken stream is logged, the
 reconnect delay is awaited (cancellable) and the stream is reopened.
+
+Bursts are coalesced: parsed events are buffered per site and a dedicated flush
+task waits for a quiet window before invoking the callback once per site with
+the last event seen for it. Dispatching never blocks the event stream, and a
+failing callback is logged without stopping the watcher.
 """
 
 from __future__ import annotations
@@ -249,42 +254,57 @@ class DockerSdkEventSource:
 
 
 class DockerEventWatcher:
-    """Consume a :class:`DockerEventSource`, parse events and call back."""
+    """Consume a :class:`DockerEventSource`, parse events and call back.
+
+    Bursts are coalesced per site: each flush invokes ``on_event`` once per
+    distinct ``site_name`` with the last event buffered for that site. A quiet
+    window of ``debounce_seconds`` separates flushes; ``0`` dispatches as soon
+    as the flush task gets control.
+    """
 
     def __init__(
         self,
         source: DockerEventSource,
         on_event: EventCallback,
         reconnect_delay: float = 2.0,
+        debounce_seconds: float = 0.4,
     ) -> None:
         self._source = source
         self._on_event = on_event
         self._reconnect_delay = reconnect_delay
+        self._debounce_seconds = max(0.0, debounce_seconds)
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._pending: dict[str, ContainerEvent] = {}
+        self._dirty = asyncio.Event()
+        self._flush_task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         """Start the watcher task if it is not already running."""
         if self._task is not None and not self._task.done():
             return
         self._stop_event = asyncio.Event()
+        self._pending.clear()
+        self._dirty = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="hub-docker-events")
+        self._flush_task = asyncio.create_task(self._flush_loop(), name="hub-docker-events-flush")
 
     def stop(self) -> None:
         """Request a stop; await :meth:`wait_closed` for full cleanup."""
         self._stop_event.set()
-        task = self._task
-        if task is not None and not task.done():
-            task.cancel()
+        for task in (self._task, self._flush_task):
+            if task is not None and not task.done():
+                task.cancel()
 
     async def wait_closed(self) -> None:
         """Wait for the watcher task to finish, suppressing cancellation."""
-        task = self._task
+        tasks = [task for task in (self._task, self._flush_task) if task is not None]
         self._task = None
-        if task is None:
-            return
-        with suppress(asyncio.CancelledError):
-            await task
+        self._flush_task = None
+        self._pending.clear()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -292,7 +312,7 @@ class DockerEventWatcher:
                 async for raw in self._source.events():
                     if self._stop_event.is_set():
                         return
-                    await self._dispatch(raw)
+                    self._record(raw)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -313,16 +333,42 @@ class DockerEventWatcher:
             if await self._sleep_or_stop(self._reconnect_delay):
                 return
 
-    async def _dispatch(self, raw: Mapping[str, object]) -> None:
+    def _record(self, raw: Mapping[str, object]) -> None:
+        """Buffer a parsed event per site and arm the quiet-window flush."""
         event = parse_docker_event(raw)
-        if event is None:
+        if event is None or event.site_name is None:
             return
-        try:
-            await self._on_event(event)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("docker event callback failed")
+        self._pending[event.site_name] = event
+        self._dirty.set()
+
+    async def _flush_loop(self) -> None:
+        """Wait for a quiet window, then dispatch buffered events per site."""
+        while True:
+            await self._dirty.wait()
+            await self._wait_for_quiet_window()
+            pending = self._pending
+            self._pending = {}
+            self._dirty.clear()
+            if pending:
+                logger.debug("dispatching %d coalesced docker event(s)", len(pending))
+                await self._dispatch_pending(pending)
+
+    async def _wait_for_quiet_window(self) -> None:
+        """Sleep until no new event arrived for ``debounce_seconds``."""
+        while True:
+            self._dirty.clear()
+            await asyncio.sleep(self._debounce_seconds)
+            if not self._dirty.is_set():
+                return
+
+    async def _dispatch_pending(self, pending: Mapping[str, ContainerEvent]) -> None:
+        for event in pending.values():
+            try:
+                await self._on_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("docker event callback failed")
 
     async def _sleep_or_stop(self, seconds: float) -> bool:
         with suppress(TimeoutError):

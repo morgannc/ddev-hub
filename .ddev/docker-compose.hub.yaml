@@ -32,6 +32,9 @@ services:
       - HUB_PROJECTS_ROOT=${HUB_PROJECTS_ROOT}
       - HUB_AGENT_ALLOWED_PROJECTS=${HUB_AGENT_ALLOWED_PROJECTS}
       - HUB_DISK_MOUNTS=${HUB_DISK_MOUNTS}
+      - HUB_ENRICH_CONCURRENCY=${HUB_ENRICH_CONCURRENCY:-6}
+      - HUB_STARTUP_SIZES_DELAY=${HUB_STARTUP_SIZES_DELAY:-60}
+      - HUB_SIZES_PER_TICK=${HUB_SIZES_PER_TICK:-8}
       - HUB_AGENT_TOKEN_FILE=/run/hub/token
     volumes:
       # Only the agent gets privileged access to the host.

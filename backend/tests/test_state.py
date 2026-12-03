@@ -20,20 +20,31 @@ Project = dict[str, object]
 class FakeAgentSource:
     """In-memory stand-in for :class:`~hub_web.agent_client.AgentClient`."""
 
-    def __init__(self, projects: list[Project]) -> None:
+    def __init__(
+        self,
+        projects: list[Project],
+        *,
+        list_gate: asyncio.Event | None = None,
+    ) -> None:
         self.projects: list[Project] = deepcopy(projects)
         self.events: asyncio.Queue[dict[str, object] | BaseException | None] = asyncio.Queue()
         self.list_calls = 0
         self.stream_calls = 0
         self.fail_list_count = 0
         self.stream_started = asyncio.Event()
+        self.list_started = asyncio.Event()
+        self.list_gate = list_gate
 
     async def list_projects(self) -> list[Project]:
         self.list_calls += 1
+        snapshot = deepcopy(self.projects)
+        self.list_started.set()
+        if self.list_gate is not None and self.list_calls > 1:
+            await self.list_gate.wait()
         if self.fail_list_count > 0:
             self.fail_list_count -= 1
             raise AgentUnavailable("agent down")
-        return deepcopy(self.projects)
+        return snapshot
 
     async def stream_events(self) -> AsyncIterator[dict[str, object]]:
         self.stream_calls += 1
@@ -294,4 +305,93 @@ async def test_unknown_event_type_is_ignored() -> None:
     finally:
         pending.cancel()
         await subscription.aclose()
+        await state.stop()
+
+
+async def test_reconcile_discovers_project_created_before_subscription() -> None:
+    fake = FakeAgentSource([{"name": "alpha"}])
+    state = LiveState(Settings(), fake, reconcile_interval=0.01)
+
+    await _start(state, fake)
+    try:
+        fake.projects = [{"name": "alpha"}, {"name": "gamma"}]
+
+        await _wait_until(lambda: state.get_project("gamma") is not None)
+
+        assert fake.list_calls >= 2
+        assert [project["name"] for project in state.projects()] == ["alpha", "gamma"]
+    finally:
+        await state.stop()
+
+
+async def test_reconcile_failure_keeps_cache_and_recovers() -> None:
+    fake = FakeAgentSource([{"name": "alpha"}])
+    state = LiveState(Settings(), fake, reconcile_interval=0.01)
+
+    await _start(state, fake)
+    try:
+        baseline = fake.list_calls
+        fake.fail_list_count = 1
+        fake.projects = [{"name": "alpha"}, {"name": "beta"}]
+
+        await _wait_until(lambda: fake.list_calls >= baseline + 1)
+
+        assert state.get_project("alpha") == {"name": "alpha"}
+        assert state.get_project("beta") is None
+        assert state.agent_connected is True
+
+        await _wait_until(lambda: state.get_project("beta") is not None)
+        assert state.agent_connected is True
+        assert fake.list_calls >= baseline + 2
+    finally:
+        await state.stop()
+
+
+async def test_stop_cancels_the_reconcile_task() -> None:
+    fake = FakeAgentSource([{"name": "alpha"}])
+    state = LiveState(Settings(), fake, reconcile_interval=0.01)
+
+    await _start(state, fake)
+    reconcile_task = state._reconcile_task
+    assert reconcile_task is not None
+
+    await state.stop()
+
+    assert reconcile_task.done()
+    assert state._reconcile_task is None
+    assert state.agent_connected is False
+
+
+async def test_event_during_reconcile_is_not_lost() -> None:
+    gate = asyncio.Event()
+    fake = FakeAgentSource([{"name": "alpha"}], list_gate=gate)
+    state = LiveState(Settings(), fake, reconcile_interval=0.01)
+
+    await _start(state, fake)
+    try:
+        fake.list_started.clear()
+        fake.projects = [
+            {"name": "alpha"},
+            {"name": "delta"},
+            {"name": "gamma", "status": "stopped"},
+        ]
+        await _wait_until(lambda: fake.list_started.is_set())
+
+        fake.events.put_nowait(
+            {"type": "project.updated", "project": {"name": "gamma", "status": "running"}}
+        )
+        await _wait_until(lambda: (state.get_project("gamma") or {}).get("status") == "running")
+        fake.projects = [
+            {"name": "alpha"},
+            {"name": "delta"},
+            {"name": "gamma", "status": "running"},
+        ]
+
+        gate.set()
+
+        await _wait_until(lambda: state.get_project("delta") is not None)
+        assert state.get_project("alpha") == {"name": "alpha"}
+        assert state.get_project("gamma") == {"name": "gamma", "status": "running"}
+    finally:
+        gate.set()
         await state.stop()

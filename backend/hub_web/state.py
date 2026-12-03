@@ -6,8 +6,10 @@ module keeps that state and the 15-minute metric rings in memory so every
 read endpoint can answer without calling the agent.
 
 The event stream is not replayed by the agent: after any failure the loop
-reloads the project list before subscribing again. Failures never kill the
-background task; the next attempt waits for an exponential backoff.
+reloads the project list before subscribing again, and a periodic
+reconciliation re-lists projects so an event emitted between the initial
+list and the subscription cannot be lost. Failures never kill the background
+task; the next attempt waits for an exponential backoff.
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ _DEFAULT_RETENTION_SECONDS = 900.0
 _DEFAULT_HISTORY_SIZE = 1000
 _DEFAULT_BACKOFF_INITIAL = 1.0
 _DEFAULT_BACKOFF_MAX = 30.0
+_DEFAULT_RECONCILE_INTERVAL = 30.0
+_FIRST_RECONCILE_INTERVAL = 1.0
 _SUBSCRIBER_QUEUE_SIZE = 256
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -73,6 +77,7 @@ class LiveState:
         history_size: int = _DEFAULT_HISTORY_SIZE,
         backoff_initial: float = _DEFAULT_BACKOFF_INITIAL,
         backoff_max: float = _DEFAULT_BACKOFF_MAX,
+        reconcile_interval: float = _DEFAULT_RECONCILE_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
         sleep: Sleep = asyncio.sleep,
     ) -> None:
@@ -88,10 +93,18 @@ class LiveState:
         self._subscribers: set[asyncio.Queue[SseEvent]] = set()
         self._connected = False
         self._task: asyncio.Task[None] | None = None
+        self._reconcile_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._connected_event = asyncio.Event()
+        self._state_lock = asyncio.Lock()
+        self._load_lock = asyncio.Lock()
+        self._mutation_revision = 0
+        self._event_mutations: dict[str, int] = {}
+        self._self_name_revision = 0
         self._retention_seconds = retention_seconds
         self._backoff_initial = backoff_initial
         self._backoff_max = backoff_max
+        self._reconcile_interval = reconcile_interval
         self._clock = clock
         self._sleep = sleep
 
@@ -154,16 +167,28 @@ class LiveState:
         """
         if self._task is not None and not self._task.done():
             return
+        if self._reconcile_task is not None and not self._reconcile_task.done():
+            return
         self._stop_event.clear()
-        self._task = asyncio.create_task(self.run())
+        self._connected_event.clear()
+        self._task = asyncio.create_task(self.run(), name="hub-web-state")
+        self._reconcile_task = asyncio.create_task(self._reconcile_loop(), name="hub-web-reconcile")
 
     async def stop(self) -> None:
-        """Cancel the background loop and wait for it to finish."""
+        """Cancel the background loops and wait for them to finish."""
         self._stop_event.set()
-        task = self._task
+        self._connected_event.clear()
+        main_task = self._task
+        reconcile_task = self._reconcile_task
         self._task = None
-        if task is not None:
-            task.cancel()
+        self._reconcile_task = None
+        if main_task is not None:
+            main_task.cancel()
+        if reconcile_task is not None:
+            reconcile_task.cancel()
+        for task in (main_task, reconcile_task):
+            if task is None:
+                continue
             with suppress(asyncio.CancelledError):
                 await task
         self._connected = False
@@ -175,11 +200,12 @@ class LiveState:
             try:
                 await self._load_projects()
                 self._connected = True
+                self._connected_event.set()
                 backoff = self._backoff_initial
                 async for event in self._client.stream_events():
                     if self._stop_event.is_set():
                         break
-                    self._handle_event(event)
+                    await self._handle_event(event)
                     backoff = self._backoff_initial
                 if self._stop_event.is_set():
                     break
@@ -188,9 +214,11 @@ class LiveState:
                 raise
             except (AgentUnavailable, AgentError, AgentProtocolError) as exc:
                 self._connected = False
+                self._connected_event.clear()
                 logger.warning("agent connection lost: %s", exc)
             except Exception:
                 self._connected = False
+                self._connected_event.clear()
                 logger.exception("unexpected error in the agent loop")
             if self._stop_event.is_set():
                 break
@@ -200,28 +228,72 @@ class LiveState:
                 raise
             backoff = min(backoff * 2, self._backoff_max)
         self._connected = False
+        self._connected_event.clear()
+
+    async def _reconcile_loop(self) -> None:
+        """Periodically re-list projects to heal events lost around startup."""
+        first = True
+        while not self._stop_event.is_set():
+            await self._connected_event.wait()
+            while not self._stop_event.is_set() and self._connected_event.is_set():
+                delay = self._reconcile_interval
+                if first and not self._projects:
+                    delay = min(_FIRST_RECONCILE_INTERVAL, self._reconcile_interval)
+                first = False
+                await self._sleep(delay)
+                if self._stop_event.is_set() or not self._connected_event.is_set():
+                    break
+                try:
+                    await self._load_projects()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("project reconciliation failed: %s", exc)
 
     # -- agent input -------------------------------------------------------
 
     async def _load_projects(self) -> None:
-        """Rebuild the project cache from ``GET /v1/projects``."""
-        projects = await self._client.list_projects()
-        rebuilt: dict[str, dict[str, object]] = {}
-        self_name: str | None = None
-        for item in projects:
-            name = item.get("name")
-            if not isinstance(name, str) or not name:
-                raise AgentProtocolError("project without a name")
-            rebuilt[name] = deepcopy(item)
-            if item.get("self") is True:
-                self_name = name
-        self._projects = rebuilt
-        self._self_name = self_name
-        for name in list(self._project_samples):
-            if name not in rebuilt:
-                del self._project_samples[name]
+        """Rebuild the project cache from ``GET /v1/projects``.
 
-    def _handle_event(self, event: dict[str, object]) -> None:
+        The HTTP call happens outside the state lock. Events that land while
+        the list request is in flight are newer than the snapshot, so the
+        rebuilt dict is merged with them instead of replacing the cache
+        wholesale.
+        """
+        async with self._load_lock:
+            async with self._state_lock:
+                revision = self._mutation_revision
+            projects = await self._client.list_projects()
+            rebuilt: dict[str, dict[str, object]] = {}
+            self_name: str | None = None
+            for item in projects:
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    raise AgentProtocolError("project without a name")
+                rebuilt[name] = deepcopy(item)
+                if item.get("self") is True:
+                    self_name = name
+            async with self._state_lock:
+                for name, mutated_at in self._event_mutations.items():
+                    if mutated_at <= revision:
+                        continue
+                    current = self._projects.get(name)
+                    if current is None:
+                        rebuilt.pop(name, None)
+                    else:
+                        merged = deepcopy(rebuilt.get(name, {}))
+                        merged.update(deepcopy(current))
+                        rebuilt[name] = merged
+                if self._self_name_revision > revision:
+                    self_name = self._self_name
+                self._projects = rebuilt
+                self._self_name = self_name
+                self._event_mutations.clear()
+                for name in list(self._project_samples):
+                    if name not in rebuilt:
+                        del self._project_samples[name]
+
+    async def _handle_event(self, event: dict[str, object]) -> None:
         """Update the cache from one agent event, then publish if visible."""
         event_type = event.get("type")
         if not isinstance(event_type, str):
@@ -237,10 +309,15 @@ class LiveState:
             if not isinstance(name, str) or not name:
                 logger.debug("ignoring %s event without a project name", event_type)
                 return
-            self._projects[name] = deepcopy(project)
-            if project.get("self") is True:
-                self._self_name = name
-            if self._visible(name):
+            async with self._state_lock:
+                self._projects[name] = deepcopy(project)
+                self._mutation_revision += 1
+                self._event_mutations[name] = self._mutation_revision
+                if project.get("self") is True:
+                    self._self_name = name
+                    self._self_name_revision = self._mutation_revision
+                visible = self._visible(name)
+            if visible:
                 self._publish(event)
             return
 
@@ -249,11 +326,15 @@ class LiveState:
             if not isinstance(name, str) or not name:
                 logger.debug("ignoring project.removed without a name")
                 return
-            visible = self._visible(name)
-            self._projects.pop(name, None)
-            self._project_samples.pop(name, None)
-            if self._self_name == name:
-                self._self_name = None
+            async with self._state_lock:
+                visible = self._visible(name)
+                self._projects.pop(name, None)
+                self._project_samples.pop(name, None)
+                self._mutation_revision += 1
+                self._event_mutations[name] = self._mutation_revision
+                if self._self_name == name:
+                    self._self_name = None
+                    self._self_name_revision = self._mutation_revision
             if visible:
                 self._publish(event)
             return
@@ -263,7 +344,8 @@ class LiveState:
             if metrics is None:
                 logger.debug("ignoring metrics.host without metrics")
                 return
-            self._append_host(metrics)
+            async with self._state_lock:
+                self._append_host(metrics)
             self._publish(event)
             return
 
@@ -272,7 +354,10 @@ class LiveState:
             if projects is None:
                 logger.debug("ignoring metrics.projects without projects")
                 return
-            self._apply_project_metrics(projects)
+            async with self._state_lock:
+                published = self._apply_project_metrics(projects)
+            if published is not None:
+                self._publish(published)
             return
 
         if event_type == "heartbeat":
@@ -285,27 +370,38 @@ class LiveState:
 
         logger.debug("ignoring unknown agent event type %s", event_type)
 
-    def _apply_project_metrics(self, projects: dict[str, object]) -> None:
-        """Store project samples and publish only the visible subset."""
+    def _apply_project_metrics(self, projects: dict[str, object]) -> dict[str, object] | None:
+        """Store project samples and return the visible subset to publish."""
         now = self._clock()
         visible: dict[str, object] = {}
+        mutated: list[str] = []
         for name, raw_metrics in projects.items():
             metrics = _object_dict(raw_metrics)
             if metrics is None:
                 continue
             current = self._projects.get(name)
             if current is not None:
+                changed = False
                 if "cpu_percent" in metrics:
                     current["cpu_percent"] = metrics["cpu_percent"]
+                    changed = True
                 if "memory_mb" in metrics:
                     current["memory_mb"] = metrics["memory_mb"]
+                    changed = True
+                if changed:
+                    mutated.append(name)
             samples = self._project_samples.setdefault(name, deque())
             samples.append((now, deepcopy(metrics)))
             self._prune(samples)
             if self._visible(name):
                 visible[name] = deepcopy(metrics)
+        if mutated:
+            self._mutation_revision += 1
+            for name in mutated:
+                self._event_mutations[name] = self._mutation_revision
         if visible:
-            self._publish({"type": "metrics.projects", "projects": visible})
+            return {"type": "metrics.projects", "projects": visible}
+        return None
 
     def _append_host(self, metrics: dict[str, object]) -> None:
         """Append one host sample to the retention ring."""

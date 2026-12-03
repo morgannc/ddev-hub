@@ -159,11 +159,16 @@ class SizeService:
         registry: Mapping[str, RegistryEntry],
         *,
         force: bool = False,
+        limit: int | None = None,
     ) -> dict[str, SizeInfo]:
-        """Refresh every project's size, honouring the TTL unless ``force``.
+        """Refresh project sizes, honouring the TTL unless ``force``.
 
-        Concurrent walks are capped by the service semaphore. Any per-project
-        failure is isolated and logged; this coroutine never raises.
+        ``limit`` bounds how many pending projects are measured in this call so
+        a large registry can be walked across several ticks. Pending entries
+        beyond the limit are left for later ticks; their cached value, when
+        present, is still returned. ``limit=None`` measures every pending
+        project. Concurrent walks are capped by the service semaphore. Any
+        per-project failure is isolated and logged; this coroutine never raises.
         """
         results: dict[str, SizeInfo] = {}
         pending: list[RegistryEntry] = []
@@ -175,19 +180,26 @@ class SizeService:
                     continue
             pending.append(entry)
 
-        if pending:
+        selected = pending if limit is None else pending[: max(limit, 0)]
+
+        if selected:
             try:
                 computed = await asyncio.gather(
-                    *(self._compute_limited(entry) for entry in pending)
+                    *(self._compute_limited(entry) for entry in selected)
                 )
             except Exception as exc:
                 # Defensive: ``_compute_limited`` already isolates failures.
                 logger.warning("size refresh failed (%s)", type(exc).__name__)
-                computed = []
             else:
-                for entry, info in zip(pending, computed, strict=True):
+                for entry, info in zip(selected, computed, strict=True):
                     self._cache[entry.name] = info
                     results[entry.name] = info
+
+        for name in registry:
+            if name not in results:
+                cached = self._cache.get(name)
+                if cached is not None:
+                    results[name] = cached
 
         return {name: results[name] for name in registry if name in results}
 

@@ -278,6 +278,108 @@ async def test_compute_skips_missing_and_outside_root(tmp_path: Path) -> None:
     assert calls == []
 
 
+def _make_registry(tmp_path: Path, count: int) -> dict[str, RegistryEntry]:
+    registry: dict[str, RegistryEntry] = {}
+    for index in range(count):
+        target = tmp_path / f"project-{index}"
+        target.mkdir()
+        registry[target.name] = make_entry(target.name, target)
+    return registry
+
+
+async def test_refresh_limit_none_computes_all_pending(tmp_path: Path) -> None:
+    calls: list[Path] = []
+
+    def size_fn(path: Path) -> int:
+        calls.append(path)
+        return 100
+
+    registry = _make_registry(tmp_path, 4)
+    service = SizeService(AgentSettings(), size_fn=size_fn)
+
+    results = await service.refresh(registry, limit=None)
+
+    assert list(results) == list(registry)
+    assert len(calls) == 4
+
+
+async def test_refresh_limit_bounds_computation_and_later_ticks(tmp_path: Path) -> None:
+    calls: list[Path] = []
+
+    def size_fn(path: Path) -> int:
+        calls.append(path)
+        return 100
+
+    registry = _make_registry(tmp_path, 4)
+    service = SizeService(AgentSettings(), size_fn=size_fn)
+
+    first = await service.refresh(registry, limit=2)
+
+    assert list(first) == list(registry)[:2]
+    assert len(calls) == 2
+
+    second = await service.refresh(registry, limit=2)
+
+    assert list(second) == list(registry)
+    assert len(calls) == 4
+
+
+async def test_refresh_limit_returns_cached_entries(tmp_path: Path) -> None:
+    clock = FakeClock()
+    calls: list[Path] = []
+
+    def size_fn(path: Path) -> int:
+        calls.append(path)
+        return 512
+
+    registry = _make_registry(tmp_path, 4)
+    service = SizeService(
+        AgentSettings(),
+        size_fn=size_fn,
+        ttl_seconds=10.0,
+        clock=clock,
+    )
+    first = await service.refresh(registry, force=True)
+    assert len(calls) == 4
+
+    clock.value += 11.0
+    second = await service.refresh(registry, limit=1)
+
+    assert list(second) == list(registry)
+    assert len(calls) == 5
+    recomputed = next(iter(registry))
+    assert second[recomputed].computed_at == clock.value
+    for name in list(registry)[1:]:
+        assert second[name] == first[name]
+
+
+async def test_refresh_limit_non_positive_computes_nothing(tmp_path: Path) -> None:
+    clock = FakeClock()
+    calls: list[Path] = []
+
+    def size_fn(path: Path) -> int:
+        calls.append(path)
+        return 100
+
+    registry = _make_registry(tmp_path, 3)
+    service = SizeService(
+        AgentSettings(),
+        size_fn=size_fn,
+        ttl_seconds=10.0,
+        clock=clock,
+    )
+
+    assert await service.refresh(registry, limit=0) == {}
+    assert await service.refresh(registry, limit=-5) == {}
+    assert calls == []
+
+    cached = await service.refresh(registry, force=True)
+    clock.value += 11.0
+
+    assert await service.refresh(registry, limit=0) == cached
+    assert len(calls) == 3
+
+
 def test_apply_size_updates_both_fields() -> None:
     state = ProjectState(name="demo")
     info = SizeInfo(name="demo", bytes=2048, label="2.0 KB", computed_at=42.0)

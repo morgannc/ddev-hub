@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -40,7 +41,11 @@ logger = logging.getLogger("hub_agent.enrich")
 
 DESCRIBE_TIMEOUT_SECONDS = 30.0
 DEFAULT_DESCRIBE_TTL_SECONDS = 600.0
+DEFAULT_FILES_TTL_SECONDS = 600.0
 CONFIG_RELATIVE_PATH = Path(".ddev") / "config.yaml"
+
+type FileStat = tuple[str, int, int] | None
+type FileSignature = tuple[FileStat, FileStat, FileStat, FileStat, FileStat]
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -393,6 +398,10 @@ class CmsInfo:
     version: str = ""
 
 
+type FileReadResult = tuple[CmsInfo, str, str | None]
+type FileCacheEntry = tuple[FileSignature, CmsInfo, str, str | None, float]
+
+
 def _read_confined(path: Path, root: Path) -> str | None:
     """Read ``path`` only when its real path stays inside ``root``.
 
@@ -574,10 +583,58 @@ def apply_last_commit(state: ProjectState, last_commit_at: str | None) -> Projec
     return state.model_copy(update={"last_commit_at": last_commit_at})
 
 
-def _read_project_files(approot: Path, docroot: str) -> tuple[CmsInfo, str, str | None]:
+def _read_project_files(approot: Path, docroot: str) -> FileReadResult:
     if not approot.is_dir():
         return CmsInfo(), "", None
     return read_cms_info(approot, docroot), read_git_branch(approot), read_last_commit(approot)
+
+
+def _stat_entry(path: Path) -> FileStat:
+    """Return ``(path, mtime_ns, size)`` for ``path`` or ``None`` when absent."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _files_signature(approot: Path, docroot: str) -> FileSignature:
+    """Fingerprint the files that feed CMS and git enrichment.
+
+    Only ``stat`` metadata is collected, so missing paths stay cheap and never
+    raise. ``.git`` may be a directory or a ``gitdir:`` redirect file; the
+    resolved HEAD and reflog paths are fingerprinted either way.
+    """
+    wp_approot = approot / "wp-includes" / "version.php"
+    wp_docroot = (approot / docroot / "wp-includes" / "version.php") if docroot else None
+    gitdir = _git_dir(approot)
+    head = (gitdir / "HEAD") if gitdir is not None else None
+    reflog = (gitdir / "logs" / "HEAD") if gitdir is not None else None
+    return (
+        _stat_entry(approot / "composer.lock"),
+        _stat_entry(wp_approot),
+        None if wp_docroot is None else _stat_entry(wp_docroot),
+        None if head is None else _stat_entry(head),
+        None if reflog is None else _stat_entry(reflog),
+    )
+
+
+def _load_project_files(
+    approot: Path,
+    docroot: str,
+    cached_signature: FileSignature | None,
+    allow_reuse: bool,
+) -> tuple[FileSignature, FileReadResult | None]:
+    """Fingerprint the project files and re-read them only when needed.
+
+    ``allow_reuse`` is decided on the event loop (fresh cache, no forced
+    refresh); the worker still verifies the signature before skipping reads.
+    ``None`` as the second element means the caller may keep its cached values.
+    """
+    signature = _files_signature(approot, docroot)
+    if allow_reuse and cached_signature == signature:
+        return signature, None
+    return signature, _read_project_files(approot, docroot)
 
 
 class EnrichmentService:
@@ -590,6 +647,7 @@ class EnrichmentService:
         config_reader: Callable[[RegistryEntry], ConfigFields | None] = read_project_config,
         describe_ttl_seconds: float = DEFAULT_DESCRIBE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        files_ttl_seconds: float = DEFAULT_FILES_TTL_SECONDS,
     ) -> None:
         self._settings = settings
         self._runner: DescribeRunner = DefaultDescribeRunner(settings) if runner is None else runner
@@ -597,6 +655,8 @@ class EnrichmentService:
         self._describe_ttl_seconds = describe_ttl_seconds
         self._clock = clock
         self._cache: dict[str, tuple[DescribeFields, float]] = {}
+        self._files_ttl_seconds = files_ttl_seconds
+        self._files_cache: dict[str, FileCacheEntry] = {}
 
     def should_describe(self, name: str) -> bool:
         """Return whether the cached describe for ``name`` is missing or expired."""
@@ -616,28 +676,60 @@ class EnrichmentService:
         state: ProjectState,
         *,
         force: bool = False,
+        include_describe: bool = True,
+        refresh_files: bool = False,
     ) -> ProjectState:
-        """Return an enriched copy of ``state``; never raises."""
+        """Return an enriched copy of ``state``; never raises.
+
+        ``force`` bypasses the describe TTL. ``include_describe=False`` never
+        spawns ``ddev describe`` and applies a cached payload when present, or
+        ``.ddev/config.yaml`` otherwise. ``refresh_files`` bypasses the
+        filesystem signature cache.
+        """
         try:
             if state.status != "running":
                 enriched = self._apply_config(entry, state)
             else:
-                enriched = await self._enrich_running(entry, state, force=force)
+                enriched = await self._enrich_running(
+                    entry,
+                    state,
+                    force=force,
+                    include_describe=include_describe,
+                )
         except Exception as exc:
             logger.warning("enrichment failed for %s (%s)", entry.name, type(exc).__name__)
             enriched = state
-        return await self._apply_filesystem(entry, enriched)
+        return await self._apply_filesystem(entry, enriched, refresh_files=refresh_files)
 
-    async def _apply_filesystem(self, entry: RegistryEntry, state: ProjectState) -> ProjectState:
-        """Read CMS version, git branch and last commit off the event loop."""
+    async def _apply_filesystem(
+        self,
+        entry: RegistryEntry,
+        state: ProjectState,
+        *,
+        refresh_files: bool = False,
+    ) -> ProjectState:
+        """Read CMS version, git branch and last commit off the event loop.
+
+        The per-project signature (``mtime_ns`` and size of the relevant
+        files) plus a TTL decides whether the expensive reads can be skipped.
+        The cache is only mutated here, on the event loop.
+        """
         approot = entry.approot
         if approot is None:
             return state
+        cached = self._files_cache.get(entry.name)
+        allow_reuse = (
+            cached is not None
+            and not refresh_files
+            and self._clock() - cached[4] < self._files_ttl_seconds
+        )
         try:
-            cms, branch, last_commit = await asyncio.to_thread(
-                _read_project_files,
+            signature, fresh = await asyncio.to_thread(
+                _load_project_files,
                 approot,
                 entry.docroot or "",
+                None if cached is None else cached[0],
+                allow_reuse,
             )
         except Exception as exc:
             logger.warning(
@@ -646,6 +738,19 @@ class EnrichmentService:
                 type(exc).__name__,
             )
             return state
+        if fresh is None:
+            if cached is None:
+                return state
+            cms, branch, last_commit = cached[1], cached[2], cached[3]
+        else:
+            cms, branch, last_commit = fresh
+            self._files_cache[entry.name] = (
+                signature,
+                cms,
+                branch,
+                last_commit,
+                self._clock(),
+            )
         enriched = state
         if cms.name:
             enriched = apply_cms(enriched, cms)
@@ -659,11 +764,16 @@ class EnrichmentService:
         state: ProjectState,
         *,
         force: bool,
+        include_describe: bool,
     ) -> ProjectState:
-        if not force and not self.should_describe(entry.name):
-            cached = self._cache.get(entry.name)
+        cached = self._cache.get(entry.name)
+        if not include_describe:
             if cached is not None:
                 return apply_describe(state, cached[0])
+            return self._apply_config(entry, state)
+
+        if not force and not self.should_describe(entry.name) and cached is not None:
+            return apply_describe(state, cached[0])
 
         approot = entry.approot
         if approot is not None:

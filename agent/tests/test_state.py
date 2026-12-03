@@ -106,7 +106,11 @@ class FakeMetrics:
 class FakeEnrichment:
     def __init__(self) -> None:
         self.calls: list[tuple[str, bool]] = []
+        self.include_describe_calls: list[bool] = []
+        self.refresh_files_calls: list[bool] = []
         self.fail = False
+        self.block: asyncio.Event | None = None
+        self.entered = asyncio.Event()
 
     async def enrich(
         self,
@@ -114,8 +118,15 @@ class FakeEnrichment:
         state: ProjectState,
         *,
         force: bool = False,
+        include_describe: bool = True,
+        refresh_files: bool = False,
     ) -> ProjectState:
         self.calls.append((entry.name, force))
+        self.include_describe_calls.append(include_describe)
+        self.refresh_files_calls.append(refresh_files)
+        self.entered.set()
+        if self.block is not None:
+            await self.block.wait()
         if self.fail:
             raise RuntimeError("enrich failed")
         return state.model_copy(
@@ -137,8 +148,9 @@ class FakeSizes:
         registry: Mapping[str, RegistryEntry],
         *,
         force: bool = False,
+        limit: int | None = None,
     ) -> dict[str, SizeInfo]:
-        _ = registry, force
+        _ = registry, force, limit
         return {}
 
 
@@ -419,3 +431,119 @@ async def test_service_failures_are_swallowed_and_cache_is_kept() -> None:
     after_enrich_failure = await state.refresh()
     assert [item.name for item in after_enrich_failure] == ["alpha", "ddev-hub"]
     assert state.get("alpha") is not None
+
+
+async def test_skeleton_publishes_added_before_enrichment_without_metrics() -> None:
+    state, _registry, _docker, metrics, enrichment, bus = make_state()
+    enrichment.block = asyncio.Event()
+    stream, pending = subscribe(bus)
+    await asyncio.sleep(0)
+
+    task = asyncio.create_task(state.refresh(include_metrics=False, include_enrichment=True))
+    events = [
+        await asyncio.wait_for(pending, 1.0),
+        await asyncio.wait_for(anext(stream), 1.0),
+    ]
+
+    assert [event["type"] for event in events] == ["project.added", "project.added"]
+    assert metrics.calls == 0
+    assert not task.done()
+
+    enrichment.block.set()
+    await asyncio.wait_for(task, 1.0)
+    await stream.aclose()
+
+
+async def test_lightweight_refresh_preserves_enrichment_and_size_fields() -> None:
+    state, _registry, _docker, _metrics, _enrichment, _bus = make_state()
+    await state.refresh()
+    state.apply_sizes(
+        {"alpha": SizeInfo(name="alpha", bytes=2048, label="2.0 KB", computed_at=1.0)}
+    )
+
+    await state.refresh(include_metrics=False, include_enrichment=False)
+
+    alpha = state.get("alpha")
+    assert alpha is not None
+    assert alpha.urls == ["https://alpha.ddev.site"]
+    assert alpha.cms == "drupal"
+    assert alpha.disk_bytes == 2048
+    assert alpha.disk_label == "2.0 KB"
+
+
+async def test_enrichment_is_bounded_by_concurrency() -> None:
+    settings = AgentSettings(site_name="ddev-hub")
+    names = ["a", "b", "c", "d"]
+    registry = FakeRegistry({name: make_entry(name) for name in names})
+    docker = FakeDockerState(settings, {name: "running" for name in names})
+    metrics = FakeMetrics()
+    bus = EventBus()
+    active = 0
+    peak = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedEnrichment:
+        async def enrich(
+            self,
+            entry: RegistryEntry,
+            state: ProjectState,
+            *,
+            force: bool = False,
+            include_describe: bool = True,
+            refresh_files: bool = False,
+        ) -> ProjectState:
+            nonlocal active, peak
+            _ = entry, force, include_describe, refresh_files
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                started.set()
+            try:
+                await release.wait()
+            finally:
+                active -= 1
+            return state
+
+    state = AgentState(
+        settings,
+        registry,
+        docker,
+        metrics,
+        GatedEnrichment(),
+        FakeSizes(),
+        bus,
+        enrich_concurrency=2,
+    )
+    task = asyncio.create_task(state.refresh(include_metrics=False))
+
+    await asyncio.wait_for(started.wait(), 1.0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert peak == 2
+
+    release.set()
+    await asyncio.wait_for(task, 1.0)
+
+
+async def test_refresh_names_targets_only_selected_projects() -> None:
+    state, _registry, _docker, _metrics, enrichment, _bus = make_state()
+    await state.refresh(include_metrics=False, include_enrichment=False)
+    enrichment.calls.clear()
+
+    await state.refresh(include_metrics=False, names={"alpha"})
+
+    assert [name for name, _force in enrichment.calls] == ["alpha"]
+
+
+async def test_enrichment_publishes_updated_per_project() -> None:
+    state, _registry, _docker, _metrics, _enrichment, bus = make_state()
+    await state.refresh(include_metrics=False, include_enrichment=False)
+
+    async def action() -> None:
+        await state.refresh(include_metrics=False)
+
+    events = await capture(bus, 2, action)
+
+    assert [event["type"] for event in events] == ["project.updated", "project.updated"]
+    assert set(project_payloads(events)) == {"alpha", "ddev-hub"}

@@ -127,14 +127,20 @@ POST /v1/rescan
 1. **Registry**: parse `project_list.yaml` (map `name -> {approot, ...}`, unknown fields tolerated) and watch it (`watchfiles`, 500 ms debounce). Fallback: `ddev list -j` every 60 s if the file is unreadable.
 2. **Docker correlation**: containers with the `com.ddev.platform=ddev` label are matched via `com.ddev.site-name` and `com.ddev.approot`, and the service via `com.docker.compose.service`.
 3. **Status**: all containers running = `running`, none = `stopped`, partial or unhealthy = `degraded`, action in progress = `starting`/`stopping`, missing approot = `missing`.
-4. **Docker events** (filter `label=com.ddev.platform=ddev`, container start/stop/die/health_status/destroy): immediate status update and publication of `project.updated`.
-5. **Stats**: per container via the Docker API, aggregated per project (CPU %, memory MB). Host via psutil with `PROCFS_PATH=/host/proc` (CPU %, RAM, load) and `statvfs` on `/hostfs` + paths from `HUB_DISK_MOUNTS`.
-6. **Enrichment** in the background, never while handling a request:
-    - `ddev describe -j` on discovery, on every status change and every 10 min for started projects (URLs, services, ports, PHP, web server, database, Mailpit).
+4. **Docker events** (filter `label=com.ddev.platform=ddev`, container start/stop/die/health_status/destroy): bursts are coalesced per site and dispatched at most once per site per ~400 ms quiet window (last event wins), so a `ddev start` triggers one refresh per site instead of one per container event. The affected project is then updated and `project.updated` published; when the event identifies a site, only that project is enriched.
+5. **Stats**: per container via the Docker API, aggregated per project (CPU %, memory MB). Docker stats are never collected in the initial discovery pass; running-container stats are read with a bounded thread pool (default 6 workers) instead of sequentially. Host via psutil with `PROCFS_PATH=/host/proc` (CPU %, RAM, load) and `statvfs` on `/hostfs` + paths from `HUB_DISK_MOUNTS`.
+6. **Enrichment** in the background, never while handling a request, in three startup phases:
+    - **Skeleton pass**: after the registry refresh, one Docker container listing publishes every project immediately, without Docker stats or `ddev describe`. Readiness is set here, so the background loops only start afterwards and descriptions and URLs fill in progressively.
+    - **Static-config pass**: `.ddev/config.yaml` plus cached CMS/git information is applied without spawning `ddev describe`; cached describe fields are reused when available.
+    - **Describe warm pass**: running projects are described to fill URLs, services, ports, PHP, web server, database and Mailpit.
+
+   Enrichment is concurrent and bounded: selected projects pass through `asyncio.Semaphore(HUB_ENRICH_CONCURRENCY, default 6, clamped 1..16)` and one `project.updated` is published per changed project. The admin rescan uses a lightweight pass (`include_enrichment=False`, no Docker stats) that never wipes previously enriched fields; a Docker event may target only the affected project.
+    - `ddev describe -j` runs on the 60 s loop with a 600 s per-project TTL and is forced on discovery and on every status change (URLs, services, ports, PHP, web server, database, Mailpit).
     - `.ddev/config.yaml` for static information about stopped projects.
     - CMS version: `composer.lock` (`drupal/core`, `drupal/core-recommended`, `laravel/framework`), `wp-includes/version.php`.
-    - Git branch: read from `.git/HEAD`.
-    - Disk size: every 30 min, at most 2 concurrent scans.
+    - Git branch and last commit: read from the resolved `.git/HEAD` and `.git/logs/HEAD`.
+    - Filesystem cache: CMS/git reads are cached per project by a signature of `(path, mtime_ns, size)` over `composer.lock`, `wp-includes/version.php` (approot and docroot) and the resolved `.git` `HEAD` and `logs/HEAD`, with a 600 s TTL safety net; `refresh_files=True` bypasses the cache.
+    - Disk size: the first sizes tick is delayed by `HUB_STARTUP_SIZES_DELAY` (default 60 s); each 60 s tick measures at most `HUB_SIZES_PER_TICK` projects (default 8) with the existing 2 concurrent walks and 1800 s TTL, so sizes fill in progressively.
 7. The `ddev-hub` project itself is marked `self: true` (web hides it).
 
 ## 6. Web container
@@ -163,6 +169,9 @@ POST /v1/rescan
 | `HUB_DISK_MOUNTS` | `/` | Host paths to monitor (`path` or `path:Label`) |
 | `HUB_AGENT_ALLOWED_PROJECTS` | empty | Restricts agent actions (used in development and E2E) |
 | `HUB_JOB_CONCURRENCY` | `2` | Number of concurrent jobs |
+| `HUB_ENRICH_CONCURRENCY` | `6` | Concurrent project enrichments in the agent (clamped 1..16) |
+| `HUB_STARTUP_SIZES_DELAY` | `60` | Delay in seconds before the first directory-size tick |
+| `HUB_SIZES_PER_TICK` | `8` | Maximum projects measured per 60 s sizes tick |
 | `HUB_SESSION_TTL` | `12h` | Sliding session duration |
 | `HUB_DEFAULT_LANGUAGE` | `en` | Default language (`en` or `fr`) |
 | `HUB_DEV` | `0` | Enables the Vite daemon |

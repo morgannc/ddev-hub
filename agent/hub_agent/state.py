@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -24,7 +24,7 @@ from hub_agent.docker_state import DockerState
 from hub_agent.enrich import EnrichmentService
 from hub_agent.events import EventBus
 from hub_agent.metrics import MetricsService
-from hub_agent.models import HostMetrics, ProjectMetrics, ProjectState, ProjectStatus
+from hub_agent.models import HostMetrics, ProjectMetrics, ProjectState, ProjectStatus, ServiceState
 from hub_agent.registry import ProjectRegistry, RegistryEntry
 from hub_agent.sizes import SizeInfo, SizeService, apply_size
 
@@ -72,6 +72,8 @@ class EnrichmentSource(Protocol):
         state: ProjectState,
         *,
         force: bool = False,
+        include_describe: bool = True,
+        refresh_files: bool = False,
     ) -> ProjectState: ...
 
 
@@ -85,6 +87,7 @@ class SizeSource(Protocol):
         registry: Mapping[str, RegistryEntry],
         *,
         force: bool = False,
+        limit: int | None = None,
     ) -> Mapping[str, SizeInfo]: ...
 
 
@@ -108,6 +111,66 @@ def _comparable(state: ProjectState) -> dict[str, object]:
     return state.model_dump(mode="json", exclude={"last_seen"})
 
 
+_ENRICHED_FIELDS: tuple[str, ...] = (
+    "type",
+    "docroot",
+    "cms",
+    "cms_version",
+    "php_version",
+    "webserver",
+    "database",
+    "branch",
+    "last_commit_at",
+    "urls",
+    "mailpit_url",
+    "disk_bytes",
+    "disk_label",
+)
+
+
+def _is_meaningful(value: object) -> bool:
+    """Return whether a cached enrichment value should override the fresh one."""
+    if value is None:
+        return False
+    if isinstance(value, (str, list, tuple)):
+        return bool(value)
+    return True
+
+
+def _carry_enrichment(previous: ProjectState, base: ProjectState) -> ProjectState:
+    """Merge enrichment fields a lightweight Docker pass does not provide."""
+    update: dict[str, object] = {
+        field: getattr(previous, field)
+        for field in _ENRICHED_FIELDS
+        if _is_meaningful(getattr(previous, field))
+    }
+    update["services"] = _merge_previous_services(base.services, previous.services)
+    return base.model_copy(update=update)
+
+
+def _merge_previous_services(
+    fresh: Sequence[ServiceState],
+    previous: Sequence[ServiceState],
+) -> list[ServiceState]:
+    """Fill fresh Docker services with cached describe ports/URLs by service key."""
+    cached = {service.service or service.name: service for service in previous}
+    merged: list[ServiceState] = []
+    for service in fresh:
+        prior = cached.get(service.service or service.name)
+        if prior is None:
+            merged.append(service)
+            continue
+        merged.append(
+            service.model_copy(
+                update={
+                    "url": prior.url if prior.url is not None else service.url,
+                    "ports": list(prior.ports) if prior.ports else list(service.ports),
+                }
+            )
+        )
+    return merged
+
+
 class AgentState:
     """Merge every data source into a cached, diffable project snapshot."""
 
@@ -120,6 +183,8 @@ class AgentState:
         enrichment: EnrichmentSource,
         sizes: SizeSource,
         event_bus: EventBus | None = None,
+        *,
+        enrich_concurrency: int = 6,
     ) -> None:
         self._settings = settings
         self._registry = registry
@@ -128,6 +193,7 @@ class AgentState:
         self._enrichment = enrichment
         self._sizes_service: SizeSource = sizes
         self._bus = EventBus() if event_bus is None else event_bus
+        self._enrich_concurrency = enrich_concurrency
 
         self._states: dict[str, ProjectState] = {}
         self._overrides: dict[str, ProjectStatus] = {}
@@ -189,6 +255,9 @@ class AgentState:
         force_describe: bool = False,
         include_metrics: bool = True,
         include_enrichment: bool = True,
+        include_describe: bool = True,
+        refresh_files: bool = False,
+        names: Collection[str] | None = None,
     ) -> list[ProjectState]:
         """Rebuild the aggregated state and publish the resulting diff.
 
@@ -196,10 +265,13 @@ class AgentState:
         previous cache, a failed metrics probe yields no metrics and an
         enrichment error leaves the base state untouched.
 
-        ``include_metrics`` and ``include_enrichment`` let a latency-sensitive
-        caller (the admin rescan) recompute status from Docker without running
-        Docker ``stats`` on every container or a ``ddev describe`` pass; the
-        background loops keep both caches warm.
+        The pass is split in two phases. The skeleton (registry + Docker state
+        plus cached metrics and sizes) is published before any enrichment, so
+        new projects appear immediately. Enrichment then runs concurrently,
+        bounded by ``enrich_concurrency``, and publishes one ``project.updated``
+        per changed project. ``include_enrichment=False`` stops after the
+        skeleton, letting latency-sensitive callers (the admin rescan) skip
+        Docker ``stats`` and ``ddev describe`` entirely.
         """
         async with self._lock:
             try:
@@ -220,11 +292,16 @@ class AgentState:
             else:
                 project_metrics = dict(self._project_metrics)
 
-            new_states: dict[str, ProjectState] = {}
-            for name, entry in registry.items():
+            previous_states = self._states
+            base_states: dict[str, ProjectState] = {}
+            for name in registry:
                 state = collected.get(name)
                 if state is None:
                     continue
+                previous = previous_states.get(name)
+                if previous is not None:
+                    state = _carry_enrichment(previous, state)
+
                 metrics = project_metrics.get(name)
                 if metrics is not None:
                     state = state.model_copy(
@@ -234,22 +311,92 @@ class AgentState:
                         }
                     )
 
-                if include_enrichment:
-                    previous = self._states.get(name)
-                    force = force_describe or previous is None or previous.status != state.status
-                    try:
-                        state = await self._enrichment.enrich(entry, state, force=force)
-                    except Exception as exc:
-                        logger.warning("enrichment failed for %s (%s)", name, type(exc).__name__)
-
                 size = self._sizes.get(name)
                 if size is not None:
                     state = apply_size(state, size)
-                new_states[name] = state
+                base_states[name] = state
 
-            self._publish_diff(self._states, new_states)
-            self._states = new_states
+            self._publish_diff(previous_states, base_states)
+            self._states = base_states
+
+            if not include_enrichment:
+                return self._sorted_states()
+
+            if names is None:
+                selected = sorted(base_states)
+            else:
+                selected = sorted(set(names) & set(base_states))
+            await self._enrich_selected(
+                registry,
+                previous_states,
+                base_states,
+                selected,
+                force_describe=force_describe,
+                include_describe=include_describe,
+                refresh_files=refresh_files,
+            )
             return self._sorted_states()
+
+    async def _enrich_selected(
+        self,
+        registry: Mapping[str, RegistryEntry],
+        previous_states: Mapping[str, ProjectState],
+        base_states: Mapping[str, ProjectState],
+        selected: Collection[str],
+        *,
+        force_describe: bool,
+        include_describe: bool,
+        refresh_files: bool,
+    ) -> None:
+        """Enrich ``selected`` projects concurrently and publish each change."""
+        semaphore = asyncio.Semaphore(self._enrich_concurrency)
+
+        async def run(name: str) -> None:
+            entry = registry[name]
+            base = base_states[name]
+            previous = previous_states.get(name)
+            force = force_describe or previous is None or previous.status != base.status
+            async with semaphore:
+                try:
+                    enriched = await self._enrichment.enrich(
+                        entry,
+                        base,
+                        force=force,
+                        include_describe=include_describe,
+                        refresh_files=refresh_files,
+                    )
+                except Exception as exc:
+                    logger.warning("enrichment failed for %s (%s)", name, type(exc).__name__)
+                    return
+
+            current = self._states.get(name)
+            if current is None:
+                return
+            if (current.cpu_percent, current.memory_mb, current.disk_bytes) != (
+                enriched.cpu_percent,
+                enriched.memory_mb,
+                enriched.disk_bytes,
+            ):
+                enriched = enriched.model_copy(
+                    update={
+                        "cpu_percent": current.cpu_percent,
+                        "memory_mb": current.memory_mb,
+                        "disk_bytes": current.disk_bytes,
+                        "disk_label": current.disk_label,
+                        "last_seen": current.last_seen,
+                    }
+                )
+            if _comparable(current) == _comparable(enriched):
+                return
+            self._states[name] = enriched
+            self._bus.publish(
+                {
+                    "type": "project.updated",
+                    "project": enriched.model_dump(mode="json"),
+                }
+            )
+
+        await asyncio.gather(*(run(name) for name in selected))
 
     async def rescan(self) -> list[ProjectState]:
         """Reload the registry and recompute status with a lightweight pass.
@@ -267,22 +414,32 @@ class AgentState:
         return await self.refresh(include_metrics=False, include_enrichment=False)
 
     async def on_registry_change(self, snapshot: Mapping[str, RegistryEntry]) -> None:
-        """Registry watcher callback; the snapshot is already loaded."""
+        """Registry watcher callback; the snapshot is already loaded.
+
+        New projects get their static config immediately without spawning
+        ``ddev describe``; the describe loop warms the rest later.
+        """
         _ = snapshot
-        # Docker stats are collected by the dedicated metrics loop; skipping
-        # them here keeps the event-driven refresh fast.
-        await self.refresh(include_metrics=False)
+        await self.refresh(
+            include_metrics=False,
+            include_enrichment=True,
+            include_describe=False,
+        )
 
     async def on_docker_event(self, event: object) -> None:
         """Docker event callback: refresh so the next pass recomputes status.
 
-        No action is triggered: the status change detected by the refresh pass
-        forces ``ddev describe`` for that project. Metrics stay on the dedicated
-        loop so a burst of container events never serialises Docker ``stats``
-        calls behind the refresh lock.
+        Only the affected project is enriched (the caller passes ``names`` when
+        the event identifies a site); the force rule re-describes it when its
+        status changed. Metrics stay on the dedicated loop so a burst of
+        container events never serialises Docker ``stats`` calls behind the
+        refresh lock.
         """
-        _ = event
-        await self.refresh(include_metrics=False)
+        site_name = getattr(event, "site_name", None)
+        await self.refresh(
+            include_metrics=False,
+            names={site_name} if isinstance(site_name, str) and site_name else None,
+        )
 
     def set_override(self, name: str, status: ProjectStatus) -> None:
         """Record an in-flight ``starting``/``stopping`` status.
@@ -415,6 +572,7 @@ def build_default_state(settings: AgentSettings) -> AgentState:
         EnrichmentService(settings),
         SizeService(settings),
         EventBus(),
+        enrich_concurrency=settings.enrich_concurrency,
     )
 
 
@@ -435,4 +593,7 @@ def build_default_runtime(settings: AgentSettings) -> AgentRuntime:
         cast("ManagedRegistry", state.registry),
         state.metrics,
         state.sizes,
+        startup_projects_delay=5.0,
+        startup_describe_delay=60.0,
+        startup_sizes_delay=settings.startup_sizes_delay,
     )

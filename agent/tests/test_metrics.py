@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from hub_agent.config import AgentSettings
+from hub_agent.docker_state import LABEL_COMPOSE_SERVICE, LABEL_SITE_NAME
 from hub_agent.metrics import (
+    DockerSdkMetricsCollector,
     HostMetricsProbe,
     MetricsService,
     aggregate_project_metrics,
@@ -590,6 +593,68 @@ def test_host_probe_without_psutil_is_neutral(
     assert result.cpu_percent == 0.0
     assert result.memory_total_bytes == 0
     assert result.disks == []
+
+
+class FakeDockerContainer:
+    def __init__(self, index: int, *, fail: bool = False) -> None:
+        self.id = f"id-{index}"
+        self.name = f"ddev-site{index}-web"
+        self.labels = {
+            LABEL_SITE_NAME: f"site{index}",
+            LABEL_COMPOSE_SERVICE: "web",
+        }
+        self._fail = fail
+
+    def stats(self, stream: bool = True) -> dict[str, object]:
+        assert stream is False
+        time.sleep(0.05)
+        if self._fail:
+            raise RuntimeError("stats failed")
+        return {"memory_stats": {"usage": 2048, "limit": 4096}}
+
+
+class FakeContainerCollection:
+    def __init__(self, containers: list[FakeDockerContainer]) -> None:
+        self._containers = containers
+
+    def list(self, **kwargs: object) -> list[FakeDockerContainer]:
+        assert kwargs.get("all") is False
+        return list(self._containers)
+
+
+class FakeDockerClient:
+    def __init__(self, containers: list[FakeDockerContainer]) -> None:
+        self.containers = FakeContainerCollection(containers)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_docker_collector_parallelizes_stats_and_isolates_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    containers = [FakeDockerContainer(index) for index in range(8)]
+    containers.append(FakeDockerContainer(8, fail=True))
+    client = FakeDockerClient(containers)
+    monkeypatch.setitem(sys.modules, "docker", SimpleNamespace(from_env=lambda: client))
+
+    collector = DockerSdkMetricsCollector(max_concurrency=8)
+    started = time.monotonic()
+    results = collector.collect()
+    elapsed = time.monotonic() - started
+
+    assert len(results) == 8
+    assert {item.site_name for item in results} == {f"site{index}" for index in range(8)}
+    assert client.closed is True
+    sequential = len(containers) * 0.05
+    assert elapsed < sequential * 0.75
+
+
+def test_docker_collector_clamps_concurrency_to_at_least_one() -> None:
+    assert DockerSdkMetricsCollector(max_concurrency=0)._max_concurrency == 1
+    assert DockerSdkMetricsCollector(max_concurrency=-3)._max_concurrency == 1
+    assert DockerSdkMetricsCollector(max_concurrency=4)._max_concurrency == 4
 
 
 def test_no_test_imports_the_docker_sdk() -> None:

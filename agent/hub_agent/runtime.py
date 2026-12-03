@@ -2,7 +2,8 @@
 
 :class:`AgentRuntime` owns every periodic loop that feeds :class:`AgentState`:
 
-* a non-blocking initial registry refresh followed by a forced describe pass;
+* a non-blocking initial registry refresh publishing the skeleton before any
+  enrichment, then a static-config pass and a describe warm pass;
 * host metrics every 2 s and per-project metrics every 5 s;
 * ``ddev describe`` enrichment every 60 s (the service keeps a 600 s TTL);
 * folder sizes every 60 s (the service keeps a 1800 s TTL, so a real walk
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from contextlib import suppress
 from typing import Protocol
 
@@ -67,6 +68,10 @@ class RuntimeState(StateView, Protocol):
         *,
         force_describe: bool = False,
         include_metrics: bool = True,
+        include_enrichment: bool = True,
+        include_describe: bool = True,
+        refresh_files: bool = False,
+        names: Collection[str] | None = None,
     ) -> list[ProjectState]: ...
 
     async def on_registry_change(self, snapshot: Mapping[str, RegistryEntry]) -> None: ...
@@ -98,6 +103,9 @@ class AgentRuntime:
         describe_interval: float = 60.0,
         sizes_interval: float = 60.0,
         heartbeat_interval: float = 15.0,
+        startup_projects_delay: float = 0.0,
+        startup_describe_delay: float = 0.0,
+        startup_sizes_delay: float = 0.0,
     ) -> None:
         self._settings = settings
         self._state = state
@@ -114,9 +122,13 @@ class AgentRuntime:
         self._describe_interval = describe_interval
         self._sizes_interval = sizes_interval
         self._heartbeat_interval = heartbeat_interval
+        self._startup_projects_delay = startup_projects_delay
+        self._startup_describe_delay = startup_describe_delay
+        self._startup_sizes_delay = startup_sizes_delay
 
         self._stop_event = asyncio.Event()
         self._stop_lock = asyncio.Lock()
+        self._ready = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
         self._started = False
 
@@ -140,6 +152,7 @@ class AgentRuntime:
             return
         self._started = True
         self._stop_event = asyncio.Event()
+        self._ready = asyncio.Event()
 
         self._registry.on_change = self._state.on_registry_change
         self._registry.start()
@@ -152,15 +165,30 @@ class AgentRuntime:
                 name="hub-runtime-host",
             ),
             asyncio.create_task(
-                self._loop(self._projects_interval, self._tick_projects, "projects"),
+                self._loop(
+                    self._projects_interval,
+                    self._tick_projects,
+                    "projects",
+                    initial_delay=self._startup_projects_delay,
+                ),
                 name="hub-runtime-projects",
             ),
             asyncio.create_task(
-                self._loop(self._describe_interval, self._tick_describe, "describe"),
+                self._loop(
+                    self._describe_interval,
+                    self._tick_describe,
+                    "describe",
+                    initial_delay=self._startup_describe_delay,
+                ),
                 name="hub-runtime-describe",
             ),
             asyncio.create_task(
-                self._loop(self._sizes_interval, self._tick_sizes, "sizes"),
+                self._loop(
+                    self._sizes_interval,
+                    self._tick_sizes,
+                    "sizes",
+                    initial_delay=self._startup_sizes_delay,
+                ),
                 name="hub-runtime-sizes",
             ),
             asyncio.create_task(
@@ -208,27 +236,61 @@ class AgentRuntime:
             logger.warning("docker watcher wait_closed failed (%s)", type(exc).__name__)
 
     async def _initial_refresh(self) -> None:
-        """Load the registry then force one describe-enriched state pass."""
+        """Publish the skeleton, then warm static config and describe caches.
+
+        The skeleton pass runs before enrichment and sets ``_ready`` in a
+        ``finally`` so the background loops never wait on a slow or broken
+        ``ddev describe``. Each later pass isolates its own failure.
+        """
         try:
             await self._registry.refresh()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("initial registry refresh failed (%s)", type(exc).__name__)
+
         try:
-            await self._state.refresh(force_describe=True)
+            await self._state.refresh(include_metrics=False, include_enrichment=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("initial state refresh failed (%s)", type(exc).__name__)
+            logger.warning("initial skeleton refresh failed (%s)", type(exc).__name__)
+        finally:
+            self._ready.set()
+
+        try:
+            await self._state.refresh(
+                include_metrics=False,
+                include_enrichment=True,
+                include_describe=False,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("initial static refresh failed (%s)", type(exc).__name__)
+
+        try:
+            await self._state.refresh(
+                include_metrics=False,
+                include_enrichment=True,
+                include_describe=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("initial describe refresh failed (%s)", type(exc).__name__)
 
     async def _loop(
         self,
         interval: float,
         step: Callable[[], Awaitable[None]],
         label: str,
+        initial_delay: float = 0.0,
     ) -> None:
-        """Run ``step`` every ``interval`` seconds, isolating failures."""
+        """Run ``step`` every ``interval`` seconds, after ``_ready`` and a delay."""
+        await self._ready.wait()
+        if initial_delay > 0 and await self._sleep_or_stop(initial_delay):
+            return
         while not self._stop_event.is_set():
             try:
                 await step()
@@ -253,7 +315,10 @@ class AgentRuntime:
         await self._state.refresh(include_metrics=False)
 
     async def _tick_sizes(self) -> None:
-        sizes = await self._sizes.refresh(self._registry.snapshot())
+        sizes = await self._sizes.refresh(
+            self._registry.snapshot(),
+            limit=self._settings.sizes_per_tick,
+        )
         self._state.apply_sizes(sizes)
 
     async def _tick_heartbeat(self) -> None:

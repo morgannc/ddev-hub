@@ -124,6 +124,9 @@ DDEV injects the `HUB_*` variables into the project containers. Copy
 | `HUB_HOST_ROOT` | `/` | Host root mounted read-only at `/hostfs` for disk usage. On macOS, keep the Docker VM root (`/`) unless disk stats must target another host path. |
 | `HUB_AGENT_ALLOWED_PROJECTS` | empty | Comma-separated project names the agent may start, stop, or restart. Empty allows all projects; reads always remain available. |
 | `HUB_JOB_CONCURRENCY` | `2` | Number of concurrent jobs. |
+| `HUB_ENRICH_CONCURRENCY` | `6` | Concurrent project enrichments in the agent, clamped to 1 to 16. Lower it on a small host; raise it to fill descriptions and URLs faster on a large registry. |
+| `HUB_STARTUP_SIZES_DELAY` | `60` | Delay in seconds before the first directory-size measurement, so startup is not spent walking large project trees. |
+| `HUB_SIZES_PER_TICK` | `8` | Maximum projects measured per 60 s sizes tick (minimum 1). Sizes fill in progressively over several minutes on a large host. |
 | `HUB_SESSION_TTL` | `12h` | Sliding session lifetime (for example `30m`, `12h`, `7d`). |
 | `HUB_DEFAULT_LANGUAGE` | `en` | Default UI language, `en` or `fr`. |
 | `HUB_DEV` | `0` | Set to `1` to enable the Vite development daemon on port 5174. |
