@@ -183,12 +183,23 @@ class AgentState:
         state = self._states.get(name)
         return None if state is None else state.model_copy()
 
-    async def refresh(self, *, force_describe: bool = False) -> list[ProjectState]:
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+        include_enrichment: bool = True,
+    ) -> list[ProjectState]:
         """Rebuild the aggregated state and publish the resulting diff.
 
         Every downstream failure is isolated: a broken Docker listing keeps the
         previous cache, a failed metrics probe yields no metrics and an
         enrichment error leaves the base state untouched.
+
+        ``include_metrics`` and ``include_enrichment`` let a latency-sensitive
+        caller (the admin rescan) recompute status from Docker without running
+        Docker ``stats`` on every container or a ``ddev describe`` pass; the
+        background loops keep both caches warm.
         """
         async with self._lock:
             try:
@@ -203,8 +214,11 @@ class AgentState:
                 logger.warning("docker state collection failed (%s)", type(exc).__name__)
                 return self._sorted_states()
 
-            project_metrics = await self._collect_project_metrics(registry)
-            self._project_metrics = dict(project_metrics)
+            if include_metrics:
+                project_metrics = await self._collect_project_metrics(registry)
+                self._project_metrics = dict(project_metrics)
+            else:
+                project_metrics = dict(self._project_metrics)
 
             new_states: dict[str, ProjectState] = {}
             for name, entry in registry.items():
@@ -220,12 +234,13 @@ class AgentState:
                         }
                     )
 
-                previous = self._states.get(name)
-                force = force_describe or previous is None or previous.status != state.status
-                try:
-                    state = await self._enrichment.enrich(entry, state, force=force)
-                except Exception as exc:
-                    logger.warning("enrichment failed for %s (%s)", name, type(exc).__name__)
+                if include_enrichment:
+                    previous = self._states.get(name)
+                    force = force_describe or previous is None or previous.status != state.status
+                    try:
+                        state = await self._enrichment.enrich(entry, state, force=force)
+                    except Exception as exc:
+                        logger.warning("enrichment failed for %s (%s)", name, type(exc).__name__)
 
                 size = self._sizes.get(name)
                 if size is not None:
@@ -237,26 +252,37 @@ class AgentState:
             return self._sorted_states()
 
     async def rescan(self) -> list[ProjectState]:
-        """Reload the registry, then force a describe-enriched refresh."""
+        """Reload the registry and recompute status with a lightweight pass.
+
+        Only the registry and Docker container state are refreshed: Docker
+        ``stats`` and ``ddev describe`` stay on the background loops so the
+        admin request answers quickly even on a host with many projects.
+        Newly discovered projects are announced and enriched by the next
+        background tick.
+        """
         try:
             await self._registry.refresh()
         except Exception as exc:
             logger.warning("registry rescan failed (%s)", type(exc).__name__)
-        return await self.refresh(force_describe=True)
+        return await self.refresh(include_metrics=False, include_enrichment=False)
 
     async def on_registry_change(self, snapshot: Mapping[str, RegistryEntry]) -> None:
         """Registry watcher callback; the snapshot is already loaded."""
         _ = snapshot
-        await self.refresh()
+        # Docker stats are collected by the dedicated metrics loop; skipping
+        # them here keeps the event-driven refresh fast.
+        await self.refresh(include_metrics=False)
 
     async def on_docker_event(self, event: object) -> None:
         """Docker event callback: refresh so the next pass recomputes status.
 
         No action is triggered: the status change detected by the refresh pass
-        forces ``ddev describe`` for that project.
+        forces ``ddev describe`` for that project. Metrics stay on the dedicated
+        loop so a burst of container events never serialises Docker ``stats``
+        calls behind the refresh lock.
         """
         _ = event
-        await self.refresh()
+        await self.refresh(include_metrics=False)
 
     def set_override(self, name: str, status: ProjectStatus) -> None:
         """Record an in-flight ``starting``/``stopping`` status.

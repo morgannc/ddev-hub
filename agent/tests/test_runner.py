@@ -42,8 +42,14 @@ class FakeState:
     def clear_action(self, name: str) -> None:
         self.cleared.append(name)
 
-    async def refresh(self, *, force_describe: bool = False) -> list[ProjectState]:
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+    ) -> list[ProjectState]:
         _ = force_describe
+        _ = include_metrics
         self.refreshes += 1
         if self.fail_refresh:
             raise RuntimeError("refresh down")
@@ -136,6 +142,34 @@ async def test_streams_lines_and_exit_zero(tmp_path: Path) -> None:
     assert line_events(events) == ["line1", "line2"]
     assert events[-1] == {"type": "exit", "code": 0}
     assert all(event.get("stream") == "stdout" for event in events if event["type"] == "line")
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [("start", ["start", "--skip-confirmation"]), ("restart", ["restart", "--skip-confirmation"])],
+)
+async def test_start_and_restart_skip_ddev_upgrade_confirmation(
+    tmp_path: Path,
+    action: str,
+    expected: list[str],
+) -> None:
+    script = write_script(tmp_path / "args.sh", 'printf "%s\\n" "$@"\n')
+    entry = make_entry(tmp_path / "app")
+    runner = ActionRunner(make_settings(script), FakeState())
+
+    events = await collect(runner, "alpha", action, entry)
+
+    assert line_events(events) == expected
+
+
+async def test_stop_does_not_pass_skip_confirmation(tmp_path: Path) -> None:
+    script = write_script(tmp_path / "args.sh", 'printf "%s\\n" "$@"\n')
+    entry = make_entry(tmp_path / "app")
+    runner = ActionRunner(make_settings(script), FakeState())
+
+    events = await collect(runner, "alpha", "stop", entry)
+
+    assert line_events(events) == ["stop"]
 
 
 async def test_runs_with_approot_as_cwd(tmp_path: Path) -> None:

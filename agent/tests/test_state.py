@@ -332,17 +332,18 @@ async def test_apply_sizes_publishes_only_on_change() -> None:
     await assert_no_events(bus, action)
 
 
-async def test_rescan_reloads_registry_then_forces_describe() -> None:
-    state, registry, _docker, _metrics, enrichment, _bus = make_state()
+async def test_rescan_reloads_registry_without_heavy_refresh() -> None:
+    state, registry, _docker, metrics, enrichment, _bus = make_state()
     await state.refresh()
     enrichment.calls.clear()
     registry.refresh_calls = 0
+    metrics_calls = metrics.calls
 
     await state.rescan()
 
     assert registry.refresh_calls == 1
-    assert enrichment.calls
-    assert all(force for _name, force in enrichment.calls)
+    assert enrichment.calls == []
+    assert metrics.calls == metrics_calls
 
 
 async def test_override_is_propagated_to_docker_collect() -> None:

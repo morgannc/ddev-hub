@@ -50,7 +50,12 @@ class ActionState(Protocol):
 
     def clear_action(self, name: str) -> None: ...
 
-    async def refresh(self, *, force_describe: bool = False) -> list[ProjectState]: ...
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+    ) -> list[ProjectState]: ...
 
 
 async def terminate_process(proc: asyncio.subprocess.Process, grace: float) -> None:
@@ -143,7 +148,9 @@ class ActionRunner:
 
     async def _refresh_quietly(self, state: ActionState) -> None:
         try:
-            await state.refresh()
+            # Metrics are collected by the dedicated background loop; skipping
+            # them here keeps the post-action status refresh fast.
+            await state.refresh(include_metrics=False)
         except Exception as exc:
             logger.warning("state refresh after action failed (%s)", type(exc).__name__)
 
@@ -154,9 +161,18 @@ class ActionRunner:
         entry: RegistryEntry,
     ) -> AsyncIterator[ActionEvent]:
         env = {**os.environ, "DDEV_NONINTERACTIVE": "true"}
+        args = [self._settings.ddev_binary, action]
+        if action in {"start", "restart"}:
+            # DDEV's start/restart run an upgrade check: when the embedded CLI
+            # version differs from the host's recorded ``last_started_version``
+            # and projects are running, DDEV asks whether to run ``ddev
+            # poweroff``. ``DDEV_NONINTERACTIVE=true`` makes that prompt default
+            # to yes, and ``poweroff`` stops **every** project on the host, not
+            # only the target. ``--skip-confirmation`` skips that whole block so
+            # an action requested from the hub can never stop other projects.
+            args.append("--skip-confirmation")
         proc = await asyncio.create_subprocess_exec(
-            self._settings.ddev_binary,
-            action,
+            *args,
             cwd=str(entry.approot),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

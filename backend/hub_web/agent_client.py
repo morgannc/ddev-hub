@@ -25,6 +25,10 @@ from .config import Settings
 TOKEN_HEADER = "X-Hub-Agent-Token"
 
 _CONNECT_TIMEOUT_SECONDS = 5.0
+# A rescan reloads the registry and refreshes the cache; it is a heavier admin
+# action than a plain read, so it gets a wider read timeout than other JSON
+# calls while still staying bounded.
+_RESCAN_TIMEOUT_SECONDS = 120.0
 _ACTIONS = frozenset({"start", "stop", "restart"})
 
 
@@ -178,6 +182,7 @@ class AgentClient:
         path: str,
         *,
         params: Mapping[str, str | int] | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> dict[str, object]:
         headers = self._auth_headers()
         try:
@@ -186,7 +191,7 @@ class AgentClient:
                 path,
                 headers=headers,
                 params=params,
-                timeout=self._json_timeout,
+                timeout=self._json_timeout if timeout is None else timeout,
             )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, OSError) as exc:
             raise AgentUnavailable("agent unavailable") from exc
@@ -261,7 +266,11 @@ class AgentClient:
 
     async def rescan(self) -> dict[str, object]:
         """Trigger a registry refresh (``POST /v1/rescan``)."""
-        return await self._request_json("POST", "/v1/rescan")
+        return await self._request_json(
+            "POST",
+            "/v1/rescan",
+            timeout=httpx.Timeout(_RESCAN_TIMEOUT_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS),
+        )
 
     def stream_events(self) -> AsyncIterator[dict[str, object]]:
         """Yield the agent event stream (``GET /v1/events``, NDJSON)."""

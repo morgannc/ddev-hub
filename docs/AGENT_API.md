@@ -128,8 +128,11 @@ Notes:
   the stream opens, therefore with a real HTTP status and a real JSON envelope.
 - `GET /v1/projects/{name}/logs`: reads are allowed on **all** projects, including `self`,
   `outside_root` and outside the allowlist; the service is validated and the logs are followed.
-- `POST /v1/rescan`: reloads the host registry then forces a `ddev describe` pass; returns the
-  number of known projects after refresh.
+- `POST /v1/rescan`: reloads the host registry and recomputes project status from Docker. It is a
+  lightweight pass: Docker `stats` and `ddev describe` stay on the background loops, so the call
+  answers quickly on a host with many projects. Newly discovered projects are announced
+  immediately and enriched by the next background tick. Returns the number of known projects
+  after refresh.
 - Streams (`actions`, `logs`, `events`) respond with
   `Content-Type: application/x-ndjson`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 

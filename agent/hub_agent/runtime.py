@@ -62,7 +62,12 @@ class RuntimeWatcher(Protocol):
 class RuntimeState(StateView, Protocol):
     """Mutating side of :class:`AgentState` used by the loops."""
 
-    async def refresh(self, *, force_describe: bool = False) -> list[ProjectState]: ...
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+    ) -> list[ProjectState]: ...
 
     async def on_registry_change(self, snapshot: Mapping[str, RegistryEntry]) -> None: ...
 
@@ -243,7 +248,9 @@ class AgentRuntime:
         self._state.apply_project_metrics(metrics)
 
     async def _tick_describe(self) -> None:
-        await self._state.refresh()
+        # Docker stats live on the dedicated metrics loop; the describe pass
+        # only recomputes status and enrichment.
+        await self._state.refresh(include_metrics=False)
 
     async def _tick_sizes(self) -> None:
         sizes = await self._sizes.refresh(self._registry.snapshot())

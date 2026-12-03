@@ -5,7 +5,15 @@
 # routing labels; web reaches it only through the hub-socket volume.
 services:
   hub-agent:
-    build: ../agent
+    build:
+      context: ../agent
+      # The embedded DDEV CLI must match the host `ddev --version`. The agent
+      # passes --skip-confirmation to start/restart, so a mismatch can no longer
+      # trigger DDEV's upgrade `poweroff`, but keeping them aligned avoids image
+      # tag skew. Set HUB_DDEV_VERSION in .ddev/.env and rebuild after a host
+      # DDEV upgrade.
+      args:
+        DDEV_VERSION: ${HUB_DDEV_VERSION:-v1.25.6}
     container_name: ddev-${DDEV_SITENAME}-hub-agent
     restart: "no"
     # Keep DDEV from stamping com.ddev.platform/app-type/webtag on the agent:

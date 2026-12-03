@@ -117,6 +117,7 @@ DDEV injects the `HUB_*` variables into the project containers. Copy
 | Variable | Default | Purpose |
 |---|---|---|
 | `HUB_PROJECTS_ROOT` | `/home` | Host directory containing the DDEV projects; mounted into the agent. Only projects below this root can be started from the hub. |
+| `HUB_DDEV_VERSION` | `v1.25.6` | DDEV CLI version baked into the `hub-agent` image at build time. Set it to the host `ddev --version` and rebuild the agent after a DDEV upgrade. |
 | `HUB_ALLOWED_IPS` | empty | Comma-separated IP addresses or CIDR ranges allowed by nginx. Empty disables IP filtering. |
 | `HUB_DISK_MOUNTS` | `/` | Host paths watched for disk usage, comma-separated, each as `path` or `path:Label`. |
 | `HUB_HOST_PROC` | `/proc` | Host proc filesystem mounted read-only at `/host/proc`. On macOS, point it at the proc filesystem exposed by the Docker VM (usually `/proc`); override only when Docker Desktop exposes a different path. |

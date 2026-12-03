@@ -102,7 +102,12 @@ class FakeState:
     async def rescan(self) -> list[ProjectState]:
         return []
 
-    async def refresh(self, *, force_describe: bool = False) -> list[ProjectState]:
+    async def refresh(
+        self,
+        *,
+        force_describe: bool = False,
+        include_metrics: bool = True,
+    ) -> list[ProjectState]:
         self.refresh_calls.append(force_describe)
         return []
 

@@ -9,7 +9,7 @@
 FROM python:3.12-slim-bookworm
 
 # ddev CLI version installed in the image (must match the host).
-ARG DDEV_VERSION=v1.25.5
+ARG DDEV_VERSION=v1.25.6
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
