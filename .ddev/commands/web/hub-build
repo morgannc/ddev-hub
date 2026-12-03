@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+## Description: Build the DDEV Hub frontend.
+## Usage: hub-build
+## Example: ddev hub-build
+##
+## Runs inside the web container. Installs the frontend dependencies from the
+## lockfile when present, builds the SPA into web/dist and verifies the output.
+
+set -euo pipefail
+
+export PATH="/usr/local/n/bin:${PATH}"
+
+cd /var/www/html/web
+
+if [ -f package-lock.json ]; then
+    npm ci
+else
+    npm install
+fi
+
+npm run build
+
+if [ ! -f dist/index.html ]; then
+    echo "hub-build: dist/index.html was not produced" >&2
+    exit 1
+fi
+
+echo "hub-build: ok"

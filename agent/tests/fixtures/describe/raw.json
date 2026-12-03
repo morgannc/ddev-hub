@@ -1,0 +1,9 @@
+{
+  "name": "minimal",
+  "type": "php",
+  "docroot": "public",
+  "php_version": "8.4",
+  "webserver_type": "nginx-fpm",
+  "database_type": "postgres",
+  "database_version": "16"
+}

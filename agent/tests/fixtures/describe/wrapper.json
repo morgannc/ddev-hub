@@ -1,0 +1,48 @@
+{
+  "level": "info",
+  "msg": "describe table omitted",
+  "raw": {
+    "name": "demo",
+    "type": "drupal",
+    "docroot": "web",
+    "php_version": "8.3",
+    "webserver_type": "apache-fpm",
+    "router_status": "healthy",
+    "database_type": "mariadb",
+    "database_version": "11.8",
+    "httpsurl": "https://demo.ddev.site",
+    "httpurl": "http://demo.ddev.site",
+    "urls": [
+      "https://demo.ddev.site",
+      "https://127.0.0.1:32768",
+      "http://demo.ddev.site",
+      "http://127.0.0.1:32767",
+      "https://demo.ddev.site"
+    ],
+    "mailpit_url": "http://demo.ddev.site:8025",
+    "mailpit_https_url": "https://demo.ddev.site:8026",
+    "services": {
+      "web": {
+        "status": "running",
+        "exposed_ports": "80,443",
+        "https_url": "https://demo.ddev.site",
+        "http_url": "http://demo.ddev.site",
+        "host_ports_mapping": [
+          { "exposed_port": "80", "host_port": "32767" },
+          { "exposed_port": "443", "host_port": "32768" }
+        ]
+      },
+      "db": {
+        "status": "running",
+        "host_ports_mapping": [
+          { "exposed_port": "3306", "host_port": "32769" }
+        ]
+      },
+      "redis": {
+        "status": "running",
+        "https_url": "https://redis.demo.ddev.site",
+        "host_ports_mapping": []
+      }
+    }
+  }
+}

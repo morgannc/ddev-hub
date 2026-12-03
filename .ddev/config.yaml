@@ -1,0 +1,44 @@
+name: ddev-hub
+
+type: php
+
+webserver_type: nginx-fpm
+
+docroot: web/dist
+
+nodejs_version: "22"
+
+omit_containers: [db]
+
+# Small static frontend plus a local API; no Mutagen needed (see SPECS §11).
+performance_mode: none
+
+# FastAPI web API. Runs inside the web container only, bound to loopback.
+# The agent (0.2b) will be a separate container.
+# The Vite dev daemon is always declared; it idles unless HUB_DEV=1.
+web_extra_daemons:
+  - name: "api"
+    command: "bash /var/www/html/.ddev/scripts/hub-api-daemon.sh"
+    directory: /var/www/html/backend
+  - name: "vite"
+    command: "bash /var/www/html/.ddev/scripts/hub-vite-daemon.sh"
+    directory: /var/www/html
+
+# Vite dev server exposure (SPECS §6.1): HMR over https://ddev-hub.ddev.site:5174.
+# DDEV requires distinct host ports; HTTPS stays on 5174 as specified, the
+# plain-HTTP mapping moves to 5175.
+web_extra_exposed_ports:
+  - name: "vite"
+    container_port: 5173
+    http_port: 5175
+    https_port: 5174
+
+hooks:
+  post-start:
+    # DDEV starts web_extra_daemons before the container is fully ready and
+    # can lose the race when `ddev start` recreates an already-running web
+    # container. Ensure the API daemon is up once the container is ready.
+    - exec: bash -lc 'supervisorctl start webextradaemons:api >/dev/null 2>&1 || true'
+    # Build the frontend only when a package manifest exists and no build
+    # output is present. Otherwise do nothing and keep the start successful.
+    - exec: bash -lc 'if [ -f /var/www/html/web/package.json ] && [ ! -f /var/www/html/web/dist/index.html ]; then cd /var/www/html/web && if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build; fi'

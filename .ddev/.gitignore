@@ -1,0 +1,38 @@
+# User-managed .ddev/.gitignore (DDEV generated-file marker removed on purpose).
+# It keeps DDEV's generated artifacts out of git while allowing the tracked
+# environment template .ddev/.env.example.
+
+/**/.DS_Store
+/**/Thumbs.db
+/**/desktop.ini
+/**/*.example
+!/.env.example
+/.dbimageBuild
+/.ddev-docker-*.yaml
+/.*downloads
+/.env.*.local
+/.env.local
+/.homeadditions
+/.importdb*
+/.snapshot*
+/.webimageBuild
+/apache/apache-site.conf
+/commands/.gitattributes
+/config.local.y*ml
+/config.*.local.y*ml
+/db_snapshots
+/mutagen/mutagen.yml
+/mutagen/.start-synced
+/postgres/postgresql.conf
+/providers/acquia.yaml
+/providers/lagoon.yaml
+/providers/pantheon.yaml
+/providers/platform.yaml
+/providers/upsun.yaml
+/share-providers/cloudflared.sh
+/share-providers/ngrok.sh
+/traefik/config/ddev-hub.yaml
+/traefik/certs/ddev-hub.crt
+/traefik/certs/ddev-hub.key
+/xhprof/xhprof_prepend.php
+/**/README.*

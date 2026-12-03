@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+## Description: Show DDEV Hub status: web API, agent, hub version and IP filtering.
+## Usage: hub-status
+## Example: ddev hub-status
+##
+## Runs inside the web container only. It probes the local web API over
+## loopback and the agent over the shared Unix socket with the agent token.
+## It never calls Docker and never prints the token.
+
+set -euo pipefail
+
+TOKEN_FILE="/run/hub/token"
+AGENT_SOCKET="/run/hub/agent.sock"
+WEB_HEALTH_URL="http://127.0.0.1:8088/api/health"
+
+# Resolve the project root from this script's location, with a fallback to
+# the standard DDEV mount point (custom commands may run from the docroot).
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project_root="$(cd "${script_dir}/../../.." && pwd)"
+if [ ! -d "${project_root}/backend/hub_web" ]; then
+    project_root="/var/www/html"
+fi
+
+web_status="down"
+if curl -fsS --max-time 5 "${WEB_HEALTH_URL}" >/dev/null 2>&1; then
+    web_status="ok"
+fi
+
+agent_status="down"
+if [ -r "${TOKEN_FILE}" ]; then
+    token="$(cat "${TOKEN_FILE}" 2>/dev/null || true)"
+    if [ -n "${token}" ] && curl -fsS --max-time 5 \
+        --unix-socket "${AGENT_SOCKET}" \
+        -H "X-Hub-Agent-Token: ${token}" \
+        "http://localhost/v1/health" >/dev/null 2>&1; then
+        agent_status="ok"
+    fi
+    unset token
+fi
+
+hub_version="unknown"
+init_file="${project_root}/backend/hub_web/__init__.py"
+if [ -r "${init_file}" ]; then
+    parsed_version="$(sed -nE 's/^__version__[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${init_file}" | head -n 1)"
+    if [ -n "${parsed_version}" ]; then
+        hub_version="${parsed_version}"
+    fi
+fi
+
+allowed_ips="${HUB_ALLOWED_IPS:-}"
+if [ -n "${allowed_ips}" ]; then
+    ip_filter="enabled (${allowed_ips})"
+else
+    ip_filter="disabled"
+fi
+
+printf 'web: %s\n' "${web_status}"
+printf 'agent: %s\n' "${agent_status}"
+printf 'hub: %s\n' "${hub_version}"
+printf 'ip_filter: %s\n' "${ip_filter}"
+
+if [ "${web_status}" = "ok" ] && [ "${agent_status}" = "ok" ]; then
+    exit 0
+fi
+exit 1
