@@ -610,6 +610,23 @@ td {
 tr:last-child td {
   border-bottom: none;
 }
+.sort-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.sort-header:hover,
+.sort-header.active {
+  color: var(--foreground);
+}
 tbody tr:hover {
   background: color-mix(in oklch, var(--accent) 40%, transparent);
 }

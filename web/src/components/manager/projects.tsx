@@ -5,8 +5,10 @@ import { t, toast } from "@/lib/i18n";
 import {
   ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   ChevronRight,
+  ChevronsUpDown,
   ExternalLink,
   FolderGit2,
   GitBranch,
@@ -23,8 +25,42 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { useManager } from "./store";
 import { PageTitle, Select, StatusBadge, ProjectActions, CopyButton, Empty, Field } from "./common";
-import { canAdmin, canOperate } from "@/lib/domain";
+import { canAdmin, canOperate, type Project } from "@/lib/domain";
 import { apiFetch } from "@/lib/api";
+
+type SortKey =
+  | "name"
+  | "status"
+  | "type"
+  | "php"
+  | "db"
+  | "url"
+  | "cpu"
+  | "ram"
+  | "disk"
+  | "branch"
+  | "activityAt"
+  | "tags";
+
+type Direction = "asc" | "desc";
+
+const compareText = (a: string, b: string) =>
+  a.localeCompare(b, undefined, { sensitivity: "base" });
+
+const comparators: Record<SortKey, (a: Project, b: Project) => number> = {
+  name: (a, b) => compareText(a.name, b.name),
+  status: (a, b) => compareText(a.status, b.status),
+  type: (a, b) => compareText(a.type, b.type) || compareText(a.cms, b.cms),
+  php: (a, b) => compareText(a.php, b.php),
+  db: (a, b) => compareText(a.db, b.db),
+  url: (a, b) => compareText(a.url, b.url),
+  cpu: (a, b) => a.cpu - b.cpu,
+  ram: (a, b) => a.ram - b.ram,
+  disk: (a, b) => a.disk - b.disk,
+  branch: (a, b) => compareText(a.branch, b.branch),
+  activityAt: (a, b) => a.activityAt - b.activityAt,
+  tags: (a, b) => compareText(a.tags.join(", "), b.tags.join(", ")),
+};
 
 function displayHost(url: string): string {
   if (!url) return "—";
@@ -33,6 +69,42 @@ function displayHost(url: string): string {
   } catch {
     return url;
   }
+}
+
+function SortHeader({
+  label,
+  sortKey,
+  sort,
+  onSort,
+}: {
+  label: string;
+  sortKey: SortKey;
+  sort: { key: SortKey; direction: Direction } | null;
+  onSort: (key: SortKey) => void;
+}) {
+  const active = sort?.key === sortKey;
+  const direction = active ? sort.direction : null;
+  return (
+    <th
+      aria-sort={direction === "asc" ? "ascending" : direction === "desc" ? "descending" : "none"}
+    >
+      <button
+        type="button"
+        className={`sort-header${active ? " active" : ""}`}
+        onClick={() => onSort(sortKey)}
+        title={label}
+      >
+        {label}
+        {direction === "asc" ? (
+          <ArrowUp className="inline size-3" />
+        ) : direction === "desc" ? (
+          <ArrowDown className="inline size-3" />
+        ) : (
+          <ChevronsUpDown className="inline size-3 opacity-40" />
+        )}
+      </button>
+    </th>
+  );
 }
 
 export function Projects() {
@@ -46,6 +118,7 @@ export function Projects() {
   const [tag, setTag] = useState("All tags");
   const [owner, setOwner] = useState("All owners");
   const [sort, setSort] = useState("Name");
+  const [sortedBy, setSortedBy] = useState<{ key: SortKey; direction: Direction } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [tagOpen, setTagOpen] = useState(false);
   const [tagValue, setTagValue] = useState("");
@@ -72,15 +145,26 @@ export function Projects() {
         (tag === "All tags" || p.tags.includes(tag)) &&
         (owner === "All owners" || p.owner === owner),
     )
-    .sort((a, b) =>
-      sort === "Memory"
+    .sort((a, b) => {
+      if (sortedBy) {
+        const result = comparators[sortedBy.key](a, b) || compareText(a.name, b.name);
+        return sortedBy.direction === "asc" ? result : -result;
+      }
+      return sort === "Memory"
         ? b.ram - a.ram
         : sort === "CPU"
           ? b.cpu - a.cpu
           : sort === "Activity"
             ? b.activityAt - a.activityAt
-            : a.name.localeCompare(b.name),
+            : a.name.localeCompare(b.name);
+    });
+  function toggleSort(key: SortKey) {
+    setSortedBy((current) =>
+      current?.key === key
+        ? { key, direction: current.direction === "asc" ? "desc" : "asc" }
+        : { key, direction: "asc" },
     );
+  }
   const allowed = canOperate(role);
   const selectAll = () =>
     setSelected(selected.length === filtered.length ? [] : filtered.map((p) => p.name));
@@ -260,18 +344,63 @@ export function Projects() {
                       onChange={selectAll}
                     />
                   </th>
-                  <th>{t("Project")}</th>
-                  <th>{t("Status")}</th>
-                  <th>{t("Type / CMS")}</th>
-                  <th>{t("PHP")}</th>
-                  <th>{t("Database")}</th>
-                  <th>{t("URL")}</th>
-                  <th>{t("CPU")}</th>
-                  <th>{t("Memory")}</th>
-                  <th>{t("Disk")}</th>
-                  <th>{t("Branch")}</th>
-                  <th>{t("Last activity")}</th>
-                  <th>{t("Tags")}</th>
+                  <SortHeader
+                    label={t("Project")}
+                    sortKey="name"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Status")}
+                    sortKey="status"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Type / CMS")}
+                    sortKey="type"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader label={t("PHP")} sortKey="php" sort={sortedBy} onSort={toggleSort} />
+                  <SortHeader
+                    label={t("Database")}
+                    sortKey="db"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader label={t("URL")} sortKey="url" sort={sortedBy} onSort={toggleSort} />
+                  <SortHeader label={t("CPU")} sortKey="cpu" sort={sortedBy} onSort={toggleSort} />
+                  <SortHeader
+                    label={t("Memory")}
+                    sortKey="ram"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Disk")}
+                    sortKey="disk"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Branch")}
+                    sortKey="branch"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Last activity")}
+                    sortKey="activityAt"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
+                  <SortHeader
+                    label={t("Tags")}
+                    sortKey="tags"
+                    sort={sortedBy}
+                    onSort={toggleSort}
+                  />
                   <th>{t("Actions")}</th>
                 </tr>
               </thead>

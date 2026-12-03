@@ -243,6 +243,33 @@ describe("projects", () => {
     expect(screen.getByRole("link", { name: "gamma" })).toBeInTheDocument();
   });
 
+  it("sorts rows when a column header is clicked and toggles direction", async () => {
+    installFetch(adminMe);
+    renderProjects();
+
+    await projectLink("alpha");
+
+    const rowNames = () =>
+      screen
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => within(row).getAllByRole("link")[0]?.textContent);
+
+    expect(rowNames()).toEqual(["alpha", "beta", "gamma"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Project" }));
+    await waitFor(() => expect(rowNames()).toEqual(["alpha", "beta", "gamma"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Project" }));
+    await waitFor(() => expect(rowNames()).toEqual(["gamma", "beta", "alpha"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+    await waitFor(() => expect(rowNames()).toEqual(["beta", "gamma", "alpha"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+    await waitFor(() => expect(rowNames()).toEqual(["alpha", "gamma", "beta"]));
+  });
+
   it("sends selected projects to the bulk API with the chosen action", async () => {
     const fetchMock = installFetch(adminMe);
     renderProjects();
