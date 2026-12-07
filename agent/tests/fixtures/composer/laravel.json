@@ -1,0 +1,13 @@
+{
+  "packages": [
+    {
+      "name": "laravel/framework",
+      "version": "v11.31.0"
+    },
+    {
+      "name": "symfony/console",
+      "version": "v7.1.7"
+    }
+  ],
+  "packages-dev": []
+}

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+## Description: Run DDEV Hub unit tests and static checks (no Docker, no ddev).
+## Usage: hub-test
+## Example: ddev hub-test
+##
+## Runs inside the web container: ruff, mypy and pytest for the agent and the
+## web API, then lint, typecheck and vitest for the frontend. Every step stops
+## the run on its first failure. Nothing is installed and the frontend build is
+## left to `hub-build`.
+
+set -euo pipefail
+
+export PATH="/usr/local/n/bin:${PATH}"
+
+VENV="/opt/hub-venv"
+ROOT="/var/www/html"
+
+cd "${ROOT}"
+
+echo "== ruff check =="
+"${VENV}/bin/ruff" check agent backend
+
+echo "== ruff format --check =="
+"${VENV}/bin/ruff" format --check agent backend
+
+echo "== mypy agent =="
+(cd agent && "${VENV}/bin/mypy")
+
+echo "== mypy backend =="
+(cd backend && "${VENV}/bin/mypy")
+
+echo "== pytest agent =="
+(cd agent && "${VENV}/bin/pytest" --cov=hub_agent --cov-fail-under=70)
+
+echo "== pytest backend =="
+(cd backend && "${VENV}/bin/pytest" --cov=hub_web --cov-fail-under=70)
+
+echo "== architecture =="
+test ! -e /var/run/docker.sock
+test ! -e /mnt/ddev-host-config
+! command -v ddev >/dev/null 2>&1
+! command -v docker >/dev/null 2>&1
+echo "architecture: web isolated"
+
+cd "${ROOT}/web"
+
+echo "== frontend lint =="
+npm run lint
+
+echo "== frontend typecheck =="
+npm run typecheck
+
+echo "== frontend test =="
+npm run test -- --run
+
+echo "hub-test: ok"

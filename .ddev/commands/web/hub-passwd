@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+## Description: Change a DDEV Hub user password.
+## Usage: hub-passwd <email>
+## Example: ddev hub-passwd admin@example.com
+
+set -euo pipefail
+
+export PYTHONPATH=/var/www/html/backend
+exec /opt/hub-venv/bin/python -m hub_web.cli passwd "$@"

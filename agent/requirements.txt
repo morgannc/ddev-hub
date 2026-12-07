@@ -1,0 +1,7 @@
+# DDEV Hub agent dependencies (Python 3.12, pinned).
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+docker==7.2.0
+psutil==7.2.2
+PyYAML==6.0.4
+watchfiles==1.3.0

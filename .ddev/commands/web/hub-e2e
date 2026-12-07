@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+## Description: Run DDEV Hub Playwright end-to-end tests after an agent preflight.
+## Usage: hub-e2e [playwright args...]
+## Example: ddev hub-e2e
+## Example: ddev hub-e2e e2e/smoke.spec.ts
+##
+## Runs inside the web container only. It checks the closed allowlist, loads
+## the project list from the agent over the shared Unix socket, proves that an
+## action on another project is refused with 403, loads the admin credentials
+## without printing them, then runs Playwright against the real stack.
+## It never prints the agent token or the admin password.
+
+set -euo pipefail
+
+TOKEN_FILE="/run/hub/token"
+AGENT_SOCKET="/run/hub/agent.sock"
+ENV_FILE="/var/www/html/.ddev/.env"
+PROJECTS_URL="http://localhost/v1/projects"
+CREDENTIALS_FILE="/var/www/html/data/admin.credentials"
+WEB_DIR="/var/www/html/web"
+PLAYWRIGHT_BROWSERS="/ms-playwright"
+
+fail() {
+    printf 'hub-e2e: %s\n' "$*" >&2
+    exit 1
+}
+
+projects_file="$(mktemp "${TMPDIR:-/tmp}/hub-e2e-projects.XXXXXX")"
+chmod 600 "${projects_file}"
+
+cleanup() {
+    rm -f -- "${projects_file}"
+    unset token admin_email admin_password 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# 1. The allowlist must be the exact expected line; never edit it here.
+if [ ! -r "${ENV_FILE}" ]; then
+    fail "cannot read ${ENV_FILE}"
+fi
+if ! grep -Fxq 'HUB_AGENT_ALLOWED_PROJECTS=hub-e2e' "${ENV_FILE}"; then
+    fail "HUB_AGENT_ALLOWED_PROJECTS=hub-e2e is missing or different in ${ENV_FILE}; refusing to run E2E"
+fi
+printf 'preflight: allowlist ok (HUB_AGENT_ALLOWED_PROJECTS=hub-e2e)\n'
+
+# 2. Fetch the registry through the agent socket. The token stays in memory.
+[ -r "${TOKEN_FILE}" ] || fail "cannot read ${TOKEN_FILE}; is the hub agent running?"
+token="$(cat "${TOKEN_FILE}")"
+[ -n "${token}" ] || fail "agent token is empty"
+
+projects_code="$(curl -sS --max-time 15 \
+    --unix-socket "${AGENT_SOCKET}" \
+    -H "X-Hub-Agent-Token: ${token}" \
+    -o "${projects_file}" \
+    -w '%{http_code}' \
+    "${PROJECTS_URL}")" || fail "cannot query the agent at ${AGENT_SOCKET}"
+[ "${projects_code}" = "200" ] || fail "agent /v1/projects returned HTTP ${projects_code}"
+
+if ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"hub-e2e"' "${projects_file}"; then
+    fail "hub-e2e is not registered in the agent; run ddev hub-e2e-setup"
+fi
+printf 'preflight: hub-e2e present in the agent registry\n'
+
+# 3. Pick another project (prefer one already running) and prove the agent
+#    refuses to act on it. The action is blocked by the allowlist before any
+#    process starts, so no other project is ever started or stopped.
+target="$(node -e '
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const projects = Array.isArray(data.projects) ? data.projects : [];
+const candidates = projects.filter(
+  (p) => p && typeof p.name === "string" && p.name !== "hub-e2e" && !p.self,
+);
+const running = candidates.find((p) => p.status === "running");
+const picked = running || candidates[0];
+if (picked) process.stdout.write(picked.name);
+' "${projects_file}")" || fail "cannot select a project for the refusal test"
+
+[ -n "${target}" ] || fail "no project available to verify the allowlist refusal"
+[ "${target}" != "hub-e2e" ] || fail "internal error: refusal target is hub-e2e"
+
+refusal_code="$(curl -sS --max-time 20 \
+    -o /dev/null \
+    -w '%{http_code}' \
+    -X POST \
+    --unix-socket "${AGENT_SOCKET}" \
+    -H "X-Hub-Agent-Token: ${token}" \
+    "http://localhost/v1/projects/${target}/start")" \
+    || fail "refusal request for ${target} failed"
+
+if [ "${refusal_code}" = "200" ]; then
+    fail "SAFETY: agent accepted start for ${target} (HTTP 200); refusing to run Playwright"
+fi
+[ "${refusal_code}" = "403" ] || fail \
+    "expected HTTP 403 for ${target}, got ${refusal_code}; refusing to run Playwright"
+printf 'preflight: %s start refused (HTTP 403)\n' "${target}"
+
+# 4. Load the admin credentials without echoing them.
+[ -r "${CREDENTIALS_FILE}" ] || fail \
+    "cannot read ${CREDENTIALS_FILE}; run ddev hub-adduser to create the admin account"
+admin_email="$(sed -n '1p' "${CREDENTIALS_FILE}" | tr -d '\r')"
+admin_password="$(sed -n '2p' "${CREDENTIALS_FILE}" | tr -d '\r')"
+[ -n "${admin_email}" ] || fail "${CREDENTIALS_FILE} is missing the admin email on line 1"
+[ -n "${admin_password}" ] || fail "${CREDENTIALS_FILE} is missing the admin password on line 2"
+export HUB_E2E_ADMIN_EMAIL="${admin_email}"
+export HUB_E2E_ADMIN_PASSWORD="${admin_password}"
+unset admin_email admin_password
+printf 'preflight: admin credentials loaded\n'
+
+# 5. Run Playwright inside the web container against the real stack.
+[ -d "${PLAYWRIGHT_BROWSERS}" ] || fail \
+    "${PLAYWRIGHT_BROWSERS} is missing; rebuild the web image (ddev debug rebuild)"
+[ -d "${WEB_DIR}" ] || fail "web directory not found: ${WEB_DIR}"
+
+printf 'running Playwright...\n'
+cd "${WEB_DIR}"
+PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS}" npx playwright test "$@"

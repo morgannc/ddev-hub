@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+## Description: Create and start the hub-e2e DDEV test project.
+## Usage: hub-e2e-setup
+## Example: ddev hub-e2e-setup
+##
+## Runs on the host, in ddev-hub only. It creates the php project
+## ${HUB_PROJECTS_ROOT}/hub-e2e, starts it, then asks the hub agent to
+## rescan until hub-e2e appears in /v1/projects.
+## It never prints the agent token and never touches another project.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project_root="$(cd "${script_dir}/../../.." && pwd)"
+env_file="${project_root}/.ddev/.env"
+
+fail() {
+    printf 'hub-e2e-setup: %s\n' "$*" >&2
+    exit 1
+}
+
+env_value() {
+    local key="$1" line value
+    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "${env_file}" | tail -n 1 || true)"
+    [ -n "${line}" ] || return 1
+    value="${line#*=}"
+    value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${value}" == \"*\" && "${value}" == *\" ]]; then
+        value="${value:1:${#value}-2}"
+    elif [[ "${value}" == \'*\' && "${value}" == *\' ]]; then
+        value="${value:1:${#value}-2}"
+    fi
+    printf '%s' "${value}"
+}
+
+agent_rescan() {
+    (cd "${project_root}" && ddev exec -s hub-agent -- bash -lc \
+        'curl -fsS --max-time 180 -X POST --unix-socket /run/hub/agent.sock -H "X-Hub-Agent-Token: $(cat /run/hub/token)" http://localhost/v1/rescan')
+}
+
+agent_projects() {
+    (cd "${project_root}" && ddev exec -s hub-agent -- bash -lc \
+        'curl -fsS --max-time 10 --unix-socket /run/hub/agent.sock -H "X-Hub-Agent-Token: $(cat /run/hub/token)" http://localhost/v1/projects')
+}
+
+[ -r "${env_file}" ] || fail "cannot read ${env_file}"
+
+hub_projects_root="$(env_value HUB_PROJECTS_ROOT || true)"
+[ -n "${hub_projects_root}" ] || fail "HUB_PROJECTS_ROOT is empty or missing in ${env_file}"
+case "${hub_projects_root}" in
+    /*) ;;
+    *) fail "HUB_PROJECTS_ROOT must be an absolute path: ${hub_projects_root}" ;;
+esac
+[ "${hub_projects_root}" != "/" ] || fail "refusing to use / as HUB_PROJECTS_ROOT"
+
+allowed_projects="$(env_value HUB_AGENT_ALLOWED_PROJECTS || true)"
+[ "${allowed_projects}" = "hub-e2e" ] || fail \
+    "HUB_AGENT_ALLOWED_PROJECTS must be exactly hub-e2e in ${env_file} (found: '${allowed_projects}')"
+
+e2e_dir="${hub_projects_root%/}/hub-e2e"
+[ "$(basename "${e2e_dir}")" = "hub-e2e" ] || fail "unexpected hub-e2e path: ${e2e_dir}"
+
+[ -d "${hub_projects_root}" ] || fail "HUB_PROJECTS_ROOT does not exist: ${hub_projects_root}"
+root_real="$(cd "${hub_projects_root}" && pwd -P)"
+
+if [ -L "${e2e_dir}" ]; then
+    fail "refusing to use a symlinked hub-e2e directory: ${e2e_dir}"
+fi
+if [ -e "${e2e_dir}" ]; then
+    [ -d "${e2e_dir}" ] || fail "hub-e2e path exists but is not a directory: ${e2e_dir}"
+    e2e_real="$(cd "${e2e_dir}" && pwd -P)"
+    [ "${e2e_real}" = "${root_real}/hub-e2e" ] || fail \
+        "hub-e2e path escapes HUB_PROJECTS_ROOT: ${e2e_real} (root: ${root_real})"
+fi
+
+mkdir -p "${e2e_dir}"
+
+if [ ! -f "${e2e_dir}/index.php" ]; then
+    printf '%s\n' '<?php echo "DDEV Hub e2e";' > "${e2e_dir}/index.php"
+fi
+
+if [ ! -f "${e2e_dir}/.ddev/config.yaml" ]; then
+    mkdir -p "${e2e_dir}/.ddev"
+    cat > "${e2e_dir}/.ddev/config.yaml" <<'EOF'
+name: hub-e2e
+type: php
+docroot: ""
+php_version: "8.3"
+webserver_type: nginx-fpm
+performance_mode: none
+omit_containers: [db]
+EOF
+fi
+
+printf 'Starting hub-e2e in %s\n' "${e2e_dir}"
+(cd "${e2e_dir}" && ddev start)
+
+printf 'Rescanning the hub agent...\n'
+agent_rescan >/dev/null || fail \
+    "agent rescan failed; is the ddev-hub project running? (try: ddev start)"
+
+last_payload=""
+found=0
+for ((attempt = 1; attempt <= 30; attempt++)); do
+    if last_payload="$(agent_projects 2>/dev/null)" \
+        && printf '%s' "${last_payload}" | grep -Eq '"name"[[:space:]]*:[[:space:]]*"hub-e2e"'; then
+        found=1
+        break
+    fi
+    case "${attempt}" in
+        10|20) agent_rescan >/dev/null 2>&1 || true ;;
+    esac
+    sleep 1
+done
+
+if [ "${found}" -ne 1 ]; then
+    printf 'hub-e2e-setup: hub-e2e is still absent from /v1/projects after 30s\n' >&2
+    printf 'Last /v1/projects response:\n%s\n' "${last_payload:-<empty>}" >&2
+    printf 'Checks: ddev describe (ddev-hub), then ddev logs -s hub-agent.\n' >&2
+    exit 1
+fi
+
+printf 'hub-e2e is ready\n'
+printf 'path: %s\n' "${e2e_dir}"
+printf 'url: https://hub-e2e.ddev.site\n'

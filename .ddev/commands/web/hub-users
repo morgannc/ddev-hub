@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+## Description: List DDEV Hub users, optionally enable or disable one.
+## Usage: hub-users [--disable EMAIL] [--enable EMAIL]
+## Example: ddev hub-users --disable user@example.com
+
+set -euo pipefail
+
+export PYTHONPATH=/var/www/html/backend
+exec /opt/hub-venv/bin/python -m hub_web.cli users "$@"

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+## Description: Add or remove a public domain for DDEV Hub in .ddev/config.local.yaml.
+## Usage: hub-domain <fqdn> | hub-domain --remove <fqdn>
+## Example: ddev hub-domain hub.example.com
+##
+## Runs on the host, in ddev-hub only. The FQDN is validated and written to
+## the gitignored .ddev/config.local.yaml by a Python helper in the web
+## container. .ddev/.env is never read or modified. DDEV is restarted after
+## an actual change.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project_root="$(cd "${script_dir}/../../.." && pwd)"
+
+usage() {
+    printf 'Usage: ddev hub-domain <fqdn>\n' >&2
+    printf '       ddev hub-domain --remove <fqdn>\n' >&2
+    printf 'Example: ddev hub-domain hub.example.com\n' >&2
+    exit "${1:-2}"
+}
+
+action="add"
+fqdn=""
+
+case "$#" in
+    0)
+        usage
+        ;;
+    1)
+        case "$1" in
+            -h|--help)
+                usage 0
+                ;;
+            -*)
+                usage
+                ;;
+            *)
+                fqdn="$1"
+                ;;
+        esac
+        ;;
+    2)
+        case "$1" in
+            --remove|-r)
+                action="remove"
+                fqdn="$2"
+                ;;
+            *)
+                usage
+                ;;
+        esac
+        ;;
+    *)
+        usage
+        ;;
+esac
+
+[ -n "${fqdn}" ] || usage
+
+output="$(cd "${project_root}" && ddev exec \
+    /opt/hub-venv/bin/python /var/www/html/.ddev/scripts/hub-domain.py \
+    "${action}" "${fqdn}")"
+printf '%s\n' "${output}"
+
+changed=0
+case "${output}" in
+    added:*|removed:*)
+        changed=1
+        ;;
+esac
+
+restart_ddev() {
+    if [ -t 0 ]; then
+        (cd "${project_root}" && ddev restart)
+    else
+        (cd "${project_root}" && DDEV_NONINTERACTIVE=true ddev restart)
+    fi
+}
+
+if [ "${changed}" -eq 1 ]; then
+    printf 'Restarting ddev-hub...\n'
+    restart_ddev
+fi
+
+if [ "${action}" = "add" ]; then
+    printf 'Public URL: https://%s\n' "${fqdn}"
+else
+    printf 'Public domain removed: %s\n' "${fqdn}"
+fi

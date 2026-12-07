@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+## Description: Remove the hub-e2e DDEV test project.
+## Usage: hub-e2e-teardown
+## Example: ddev hub-e2e-teardown
+##
+## Runs on the host, in ddev-hub only. It deletes the hub-e2e DDEV project
+## and removes its directory after strict path validation. It never touches
+## another project and never prints the agent token.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project_root="$(cd "${script_dir}/../../.." && pwd)"
+env_file="${project_root}/.ddev/.env"
+
+fail() {
+    printf 'hub-e2e-teardown: %s\n' "$*" >&2
+    exit 1
+}
+
+env_value() {
+    local key="$1" line value
+    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "${env_file}" | tail -n 1 || true)"
+    [ -n "${line}" ] || return 1
+    value="${line#*=}"
+    value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "${value}" == \"*\" && "${value}" == *\" ]]; then
+        value="${value:1:${#value}-2}"
+    elif [[ "${value}" == \'*\' && "${value}" == *\' ]]; then
+        value="${value:1:${#value}-2}"
+    fi
+    printf '%s' "${value}"
+}
+
+agent_rescan() {
+    (cd "${project_root}" && ddev exec -s hub-agent -- bash -lc \
+        'curl -fsS --max-time 180 -X POST --unix-socket /run/hub/agent.sock -H "X-Hub-Agent-Token: $(cat /run/hub/token)" http://localhost/v1/rescan')
+}
+
+agent_projects() {
+    (cd "${project_root}" && ddev exec -s hub-agent -- bash -lc \
+        'curl -fsS --max-time 10 --unix-socket /run/hub/agent.sock -H "X-Hub-Agent-Token: $(cat /run/hub/token)" http://localhost/v1/projects')
+}
+
+[ -r "${env_file}" ] || fail "cannot read ${env_file}"
+
+hub_projects_root="$(env_value HUB_PROJECTS_ROOT || true)"
+[ -n "${hub_projects_root}" ] || fail "HUB_PROJECTS_ROOT is empty or missing in ${env_file}"
+case "${hub_projects_root}" in
+    /*) ;;
+    *) fail "HUB_PROJECTS_ROOT must be an absolute path: ${hub_projects_root}" ;;
+esac
+[ "${hub_projects_root}" != "/" ] || fail "refusing to use / as HUB_PROJECTS_ROOT"
+
+e2e_dir="${hub_projects_root%/}/hub-e2e"
+[ "$(basename "${e2e_dir}")" = "hub-e2e" ] || fail "unexpected hub-e2e path: ${e2e_dir}"
+
+[ -d "${hub_projects_root}" ] || fail "HUB_PROJECTS_ROOT does not exist: ${hub_projects_root}"
+root_real="$(cd "${hub_projects_root}" && pwd -P)"
+home_real="$(cd "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")"
+
+[ "${e2e_dir}" != "/" ] || fail "refusing to delete /"
+[ "${e2e_dir}" != "${HOME}" ] || fail "refusing to delete HOME"
+[ "${e2e_dir}" != "${home_real}" ] || fail "refusing to delete HOME"
+[ "${e2e_dir}" != "${root_real}" ] || fail "refusing to delete HUB_PROJECTS_ROOT"
+if [ -L "${e2e_dir}" ]; then
+    fail "refusing to delete a symlinked hub-e2e directory: ${e2e_dir}"
+fi
+
+if [ -e "${e2e_dir}" ]; then
+    [ -d "${e2e_dir}" ] || fail "hub-e2e path exists but is not a directory: ${e2e_dir}"
+    e2e_real="$(cd "${e2e_dir}" && pwd -P)"
+    [ "${e2e_real}" = "${root_real}/hub-e2e" ] || fail \
+        "hub-e2e path escapes HUB_PROJECTS_ROOT: ${e2e_real} (root: ${root_real})"
+
+    printf 'Deleting the hub-e2e DDEV project...\n'
+    (cd "${e2e_dir}" && ddev delete -Oy hub-e2e)
+
+    printf 'Removing %s\n' "${e2e_dir}"
+    rm -rf -- "${e2e_dir}"
+else
+    printf 'hub-e2e directory not found: %s\n' "${e2e_dir}"
+fi
+
+printf 'Rescanning the hub agent (best effort)...\n'
+if ! agent_rescan >/dev/null 2>&1; then
+    printf 'warning: agent rescan failed; hub-e2e may still appear in the cache\n' >&2
+    printf 'hub-e2e directory removed: %s\n' "${e2e_dir}"
+    exit 0
+fi
+
+still_listed=0
+for ((attempt = 1; attempt <= 10; attempt++)); do
+    if ! payload="$(agent_projects 2>/dev/null)" \
+        || ! printf '%s' "${payload}" | grep -Eq '"name"[[:space:]]*:[[:space:]]*"hub-e2e"'; then
+        still_listed=0
+        break
+    fi
+    still_listed=1
+    sleep 1
+done
+
+if [ "${still_listed}" -eq 1 ]; then
+    printf 'warning: hub-e2e is still listed by the agent after rescan\n' >&2
+else
+    printf 'hub-e2e is no longer listed by the agent\n'
+fi
+
+printf 'hub-e2e teardown complete\n'

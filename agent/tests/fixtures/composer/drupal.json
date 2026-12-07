@@ -1,0 +1,22 @@
+{
+  "packages": [
+    {
+      "name": "drupal/core",
+      "version": "v10.2.4"
+    },
+    {
+      "name": "drupal/core-recommended",
+      "version": "v11.0.1"
+    },
+    {
+      "name": "drupal/token",
+      "version": "1.15.0"
+    }
+  ],
+  "packages-dev": [
+    {
+      "name": "drupal/core-dev",
+      "version": "v11.0.1"
+    }
+  ]
+}

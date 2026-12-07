@@ -1,0 +1,56 @@
+# DDEV Hub agent container (SPECS §5.1).
+#
+# Declared as a custom DDEV service: DDEV manages it with the project, but it
+# is deliberately not routed. No ports, no VIRTUAL_HOST/HTTP_EXPOSE and no
+# routing labels; web reaches it only through the hub-socket volume.
+services:
+  hub-agent:
+    build:
+      context: ../agent
+      # The embedded DDEV CLI must match the host `ddev --version`. The agent
+      # passes --skip-confirmation to start/restart, so a mismatch can no longer
+      # trigger DDEV's upgrade `poweroff`, but keeping them aligned avoids image
+      # tag skew. Set HUB_DDEV_VERSION in .ddev/.env and rebuild after a host
+      # DDEV upgrade.
+      args:
+        DDEV_VERSION: ${HUB_DDEV_VERSION:-v1.25.6}
+    container_name: ddev-${DDEV_SITENAME}-hub-agent
+    restart: "no"
+    # Keep DDEV from stamping com.ddev.platform/app-type/webtag on the agent:
+    # only the site-name and approot labels below are allowed (SPECS §5.1).
+    x-ddev:
+      omit-ddev-labels: true
+      container-user: hub
+    labels:
+      com.ddev.site-name: ${DDEV_SITENAME}
+      com.ddev.approot: ${DDEV_APPROOT}
+    environment:
+      - DDEV_UID=${DDEV_UID}
+      - DDEV_GID=${DDEV_GID}
+      - DDEV_SITENAME=${DDEV_SITENAME}
+      - DDEV_APPROOT=${DDEV_APPROOT}
+      - HUB_PROJECTS_ROOT=${HUB_PROJECTS_ROOT}
+      - HUB_AGENT_ALLOWED_PROJECTS=${HUB_AGENT_ALLOWED_PROJECTS}
+      - HUB_DISK_MOUNTS=${HUB_DISK_MOUNTS}
+      - HUB_ENRICH_CONCURRENCY=${HUB_ENRICH_CONCURRENCY:-6}
+      - HUB_STARTUP_SIZES_DELAY=${HUB_STARTUP_SIZES_DELAY:-60}
+      - HUB_SIZES_PER_TICK=${HUB_SIZES_PER_TICK:-8}
+      - HUB_AGENT_TOKEN_FILE=/run/hub/token
+    volumes:
+      # Only the agent gets privileged access to the host.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/.ddev:/mnt/ddev-host-config:ro
+      - ${HUB_PROJECTS_ROOT}:${HUB_PROJECTS_ROOT}
+      # Host metrics. On Docker Desktop (macOS/WSL2) these defaults may need
+      # HUB_HOST_PROC/HUB_HOST_ROOT overrides; see README/limits in docs.
+      - ${HUB_HOST_PROC:-/proc}:/host/proc:ro
+      - ${HUB_HOST_ROOT:-/}:/hostfs:ro
+      - hub-socket:/run/hub
+
+  web:
+    # Web only gains the shared socket volume, nothing else.
+    volumes:
+      - hub-socket:/run/hub
+
+volumes:
+  hub-socket:

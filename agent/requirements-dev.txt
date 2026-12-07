@@ -1,0 +1,10 @@
+# DDEV Hub agent test and quality dependencies (Python 3.12, pinned).
+# Keep the tool versions identical to the ARGs in .ddev/web-build/Dockerfile.
+-r requirements.txt
+httpx==0.29.0
+pytest==8.4.2
+pytest-asyncio==1.2.0
+pytest-cov==7.0.0
+ruff==0.14.5
+mypy==1.18.2
+types-PyYAML==6.0.12.20261122

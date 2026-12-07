@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+## Description: Create a DDEV Hub user (first admin, or a viewer).
+## Usage: hub-adduser <email> [--admin] [--name NAME] [--language en|fr]
+## Example: ddev hub-adduser admin@example.com --admin
+
+set -euo pipefail
+
+export PYTHONPATH=/var/www/html/backend
+exec /opt/hub-venv/bin/python -m hub_web.cli adduser "$@"
