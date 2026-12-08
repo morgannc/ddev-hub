@@ -1,5 +1,5 @@
 # DDEV Hub agent dependencies (Python 3.12, pinned).
-fastapi==0.165.0
+fastapi==0.165.2
 uvicorn[standard]==0.55.0
 docker==7.2.0
 psutil==7.2.2
