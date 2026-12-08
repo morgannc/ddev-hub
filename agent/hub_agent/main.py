@@ -37,6 +37,7 @@ from hub_agent.security import (
     is_valid_project_name,
     require_agent_token,
     validate_action_target,
+    validate_read_target,
 )
 from hub_agent.state import StateView, build_default_runtime
 from hub_agent.system import DefaultSystemProbe, SystemProbe
@@ -267,11 +268,7 @@ def create_app(
     ) -> StreamingResponse:
         agent: StateView = request.app.state.agent
         runner: LogRunner = request.app.state.log_runner
-        if not is_valid_project_name(name):
-            raise HTTPException(status_code=404)
-        entry = agent.registry_snapshot().get(name)
-        if entry is None:
-            raise HTTPException(status_code=404)
+        entry = validate_read_target(agent_settings, agent.registry_snapshot(), name)
 
         async def log_lines() -> AsyncIterator[str]:
             async for event in runner.stream_logs(entry, service, tail):

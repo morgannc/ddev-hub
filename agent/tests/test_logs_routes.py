@@ -28,20 +28,22 @@ LINE_EVENT: ActionEvent = {"type": "line", "stream": "stdout", "line": "log line
 EXIT_EVENT: ActionEvent = {"type": "exit", "code": 0}
 
 
-def make_entry(name: str) -> RegistryEntry:
+def make_entry(name: str, *, outside_root: bool = False) -> RegistryEntry:
     return RegistryEntry(
         name=name,
         approot=Path("/home") / name,
         docroot=None,
         type="php",
-        outside_root=False,
+        outside_root=outside_root,
         raw={},
     )
 
 
 class FakeState:
-    def __init__(self, names: list[str]) -> None:
+    def __init__(self, names: list[str], *, outside_root: list[str] | None = None) -> None:
         self._entries = {name: make_entry(name) for name in names}
+        for name in outside_root or []:
+            self._entries[name] = make_entry(name, outside_root=True)
         self.event_bus = EventBus()
 
     def snapshot(self) -> list[ProjectState]:
@@ -97,7 +99,7 @@ def token_file(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def state() -> FakeState:
-    return FakeState(["ddev-hub", "hub-e2e"])
+    return FakeState(["ddev-hub", "hub-e2e", "audit"], outside_root=["outside"])
 
 
 @pytest.fixture()
@@ -149,21 +151,43 @@ def test_logs_without_token_returns_401(client: TestClient, log_runner: FakeLogR
     assert log_runner.calls == []
 
 
-def test_self_project_logs_are_readable(client: TestClient, log_runner: FakeLogRunner) -> None:
-    with client.stream(
-        "GET",
+def test_self_project_logs_are_forbidden(client: TestClient, log_runner: FakeLogRunner) -> None:
+    response = client.get(
         "/v1/projects/ddev-hub/logs",
-        params={"service": "web", "tail": 3},
+        params={"service": "web"},
         headers=auth(),
-    ) as response:
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith("application/x-ndjson")
-        assert response.headers["cache-control"] == "no-cache"
-        assert response.headers["x-accel-buffering"] == "no"
-        body = [json.loads(line) for line in response.iter_lines() if line]
+    )
 
+    assert response.status_code == 403
+    assert response.json() == {
+        "error": {"code": "agent.project_forbidden", "message": "project forbidden"}
+    }
+    assert log_runner.calls == []
+
+
+def test_outside_root_logs_are_forbidden(client: TestClient, log_runner: FakeLogRunner) -> None:
+    response = client.get(
+        "/v1/projects/outside/logs",
+        params={"service": "web"},
+        headers=auth(),
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "error": {"code": "agent.project_forbidden", "message": "project forbidden"}
+    }
+    assert log_runner.calls == []
+
+
+def test_non_allowlisted_project_logs_still_stream(
+    client: TestClient,
+    log_runner: FakeLogRunner,
+) -> None:
+    status, body = get_logs(client, "audit", service="web")
+
+    assert status == 200
     assert body == [LINE_EVENT, EXIT_EVENT]
-    assert log_runner.calls == [("ddev-hub", "web", 3)]
+    assert log_runner.calls == [("audit", "web", 200)]
 
 
 def test_default_tail_is_200(client: TestClient, log_runner: FakeLogRunner) -> None:
@@ -182,7 +206,9 @@ def test_unknown_project_returns_404(client: TestClient, log_runner: FakeLogRunn
     )
 
     assert response.status_code == 404
-    assert response.json() == {"error": {"code": "agent.not_found", "message": "not found"}}
+    assert response.json() == {
+        "error": {"code": "agent.project_not_found", "message": "project not found"}
+    }
     assert log_runner.calls == []
 
 
@@ -224,7 +250,7 @@ def test_tail_out_of_bounds_returns_422(
 
 
 def test_tail_max_is_accepted(client: TestClient, log_runner: FakeLogRunner) -> None:
-    status, _ = get_logs(client, "ddev-hub", service="web", tail=1000)
+    status, _ = get_logs(client, "hub-e2e", service="web", tail=1000)
 
     assert status == 200
-    assert log_runner.calls == [("ddev-hub", "web", 1000)]
+    assert log_runner.calls == [("hub-e2e", "web", 1000)]

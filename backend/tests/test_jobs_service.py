@@ -7,6 +7,7 @@ live state: no Docker, no ddev and no Unix socket is touched.
 from __future__ import annotations
 
 import asyncio
+import stat
 from collections.abc import AsyncIterator, Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
@@ -271,6 +272,24 @@ async def test_running_job_writes_log_broker_and_success(env: Env) -> None:
         notifications = _notifications(state)
         assert notifications[-1]["key"] == "job.success"
         assert notifications[-1]["params"] == {"project": "alpha", "job_id": job.id}
+    finally:
+        await service.stop()
+
+
+async def test_job_log_and_jobs_dir_have_restrictive_modes(env: Env) -> None:
+    """The jobs directory is 0700 and each job log is 0600 (no world access)."""
+    state = FakeLiveState()
+    service = _service(env, FakeAgent(lines=["ok"]), state)
+    jobs_dir = env.settings.jobs_dir
+    assert not jobs_dir.exists()
+    try:
+        job = await service.create_job("alpha", "start", env.user_id)
+        await service.start()
+        await _wait_until(lambda: _status(env, job.id) == "success")
+
+        log_file = jobs_dir / f"{job.id}.log"
+        assert stat.S_IMODE(jobs_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
     finally:
         await service.stop()
 

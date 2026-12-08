@@ -12,12 +12,13 @@ subscriber from the fan-out. The 15-second ping keeps idle connections alive.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 
 from sse_starlette.sse import EventSourceResponse
 
 from ..state import LiveState
+from .stream import with_session_revalidation
 
 _PING_SECONDS = 15
 
@@ -43,10 +44,18 @@ async def sse_events(
 def build_event_response(
     live_state: LiveState,
     last_event_id: int | None,
+    *,
+    is_valid: Callable[[], bool] | None = None,
 ) -> EventSourceResponse:
-    """Build the SSE response with the headers proxies must not buffer."""
+    """Build the SSE response with the headers proxies must not buffer.
+
+    When ``is_valid`` is provided the frame generator is wrapped so the stream
+    closes as soon as the session stops being valid.
+    """
+    frames = sse_events(live_state, last_event_id)
+    stream = frames if is_valid is None else with_session_revalidation(frames, is_valid=is_valid)
     return EventSourceResponse(
-        sse_events(live_state, last_event_id),
+        stream,
         ping=_PING_SECONDS,
         headers={
             "Cache-Control": "no-cache",

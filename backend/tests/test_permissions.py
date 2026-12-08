@@ -49,7 +49,9 @@ def _create_user(factory: sessionmaker[Session], email: str, role: str) -> tuple
         user = User(email=email, name=email, password_hash="hash", role=role)
         session.add(user)
         session.commit()
-        record = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+        record = create_session(
+            session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+        )
         return user.id, record.token
 
 
@@ -186,3 +188,18 @@ def test_rate_limiter_dependency_reuses_app_instance_and_client_ip(
 
     assert response.status_code == 200
     assert response.json() == {"same": True, "ip": "198.51.100.9"}
+
+
+_DAEMON_SCRIPT = Path(__file__).resolve().parents[2] / ".ddev" / "scripts" / "hub-api-daemon.sh"
+
+
+def test_hub_api_daemon_applies_restrictive_permissions() -> None:
+    """Guards the SQLite and job-log permissions against regressions (audit T02)."""
+    text = _DAEMON_SCRIPT.read_text(encoding="utf-8")
+
+    assert "umask 077" in text
+    assert "chmod 0700" in text
+    assert "chmod 0600" in text
+    assert "umask 000" not in text
+    assert "0777" not in text
+    assert "0666" not in text

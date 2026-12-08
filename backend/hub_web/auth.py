@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +40,11 @@ PASSWORD_MAX_LENGTH = 1024
 SESSION_COOKIE = "hub_session"
 CSRF_COOKIE = "hub_csrf"
 CSRF_HEADER = "X-CSRF-Token"
+
+# Minimum delay between two persisted ``last_seen_at`` / ``expires_at``
+# refreshes of the same session. Every authenticated request resolves the
+# session, so writing on each one would turn reads into SQLite commits.
+SESSION_TOUCH_INTERVAL_SECONDS: float = 60.0
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -112,6 +118,13 @@ def verify_password(password_hash: str, password: str) -> bool:
     return _default_hasher.verify(password_hash, password)
 
 
+# A random password hashed once at import, never linked to a real account.
+# Login verifies against it when the user is unknown or inactive so every
+# attempt pays the same argon2 cost, preventing timing-based enumeration.
+# It is never logged or returned to a client.
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+
+
 def validate_password(password: str) -> None:
     """Enforce the only specified password rule: length bounds.
 
@@ -180,21 +193,25 @@ def create_session(
     ip: str,
     user_agent: str,
     ttl_seconds: int,
+    max_age_seconds: int,
 ) -> SessionRecord:
     """Persist a new session and return its single-use raw token.
 
     Only the SHA-256 of the token is written to the database. ``expires_at``
-    is ``now + ttl_seconds`` and ``csrf_token`` is a fresh 32-byte secret.
+    is ``now + ttl_seconds``, clamped to the absolute ``created_at +
+    max_age_seconds`` deadline, and ``csrf_token`` is a fresh 32-byte secret.
     """
     token = generate_secret(32)
     csrf_token = generate_csrf_token()
     now = datetime.now(UTC)
+    absolute_deadline = now + timedelta(seconds=max_age_seconds)
+    sliding_deadline = now + timedelta(seconds=ttl_seconds)
     login = LoginSession(
         token_hash=hash_token(token),
         user_id=user.id,
         csrf_token=csrf_token,
         created_at=now,
-        expires_at=now + timedelta(seconds=ttl_seconds),
+        expires_at=min(sliding_deadline, absolute_deadline),
         last_seen_at=now,
         ip=ip[:45],
         user_agent=user_agent[:512],
@@ -210,12 +227,22 @@ def resolve_session_record(
     token: str,
     *,
     ttl_seconds: int,
+    max_age_seconds: int,
+    touch: bool = True,
 ) -> tuple[LoginSession, User] | None:
     """Resolve a token to ``(session, user)`` or ``None``.
 
-    A revoked session, an expired session, a missing user or an inactive user
-    all yield ``None``. A valid session has ``last_seen_at`` and a sliding
-    ``expires_at`` refreshed. This never raises for an unknown token.
+    A revoked session, a session older than ``max_age_seconds`` since
+    ``created_at``, an expired session, a missing user or an inactive user all
+    yield ``None``; the absolute age therefore wins over any sliding expiry.
+    By default a valid session has ``last_seen_at`` and a sliding
+    ``expires_at`` refreshed, but only once every
+    :data:`SESSION_TOUCH_INTERVAL_SECONDS` so authenticated reads do not commit
+    on every request. The sliding expiry is clamped to the absolute deadline.
+    With ``touch=False`` every validity check still runs but the timestamps are
+    left untouched and nothing is committed, so a periodic revalidation of an
+    open stream never extends the session. This never raises for an unknown
+    token.
     """
     if not token:
         return None
@@ -223,22 +250,41 @@ def resolve_session_record(
     if login is None or login.revoked_at is not None:
         return None
     now = datetime.now(UTC)
+    created_at = _as_utc(login.created_at)
+    if now - created_at >= timedelta(seconds=max_age_seconds):
+        return None
     if _as_utc(login.expires_at) <= now:
         return None
     user = db.get(User, login.user_id)
     if user is None or not user.active:
         return None
-    login.last_seen_at = now
-    login.expires_at = now + timedelta(seconds=ttl_seconds)
-    db.commit()
-    db.refresh(login)
-    db.refresh(user)
+    last_seen_at = _as_utc(login.last_seen_at)
+    if touch and (now - last_seen_at).total_seconds() > SESSION_TOUCH_INTERVAL_SECONDS:
+        login.last_seen_at = now
+        login.expires_at = min(
+            now + timedelta(seconds=ttl_seconds),
+            created_at + timedelta(seconds=max_age_seconds),
+        )
+        db.commit()
+        db.refresh(login)
+        db.refresh(user)
     return login, user
 
 
-def resolve_session(db: DbSession, token: str, *, ttl_seconds: int) -> User | None:
+def resolve_session(
+    db: DbSession,
+    token: str,
+    *,
+    ttl_seconds: int,
+    max_age_seconds: int,
+) -> User | None:
     """Return the active user for ``token``, or ``None`` (never raises)."""
-    record = resolve_session_record(db, token, ttl_seconds=ttl_seconds)
+    record = resolve_session_record(
+        db,
+        token,
+        ttl_seconds=ttl_seconds,
+        max_age_seconds=max_age_seconds,
+    )
     return record[1] if record is not None else None
 
 
@@ -340,11 +386,16 @@ def require_csrf(request: Request) -> None:
 
 
 class LoginRateLimiter:
-    """In-memory sliding-window limiter for login attempts.
+    """Thread-safe in-memory sliding-window limiter for login attempts.
 
-    Scoped to a single event loop: no lock is required. Expired timestamps are
-    pruned on every call and empty keys are dropped, so memory stays bounded
-    by the number of distinct keys seen within one window.
+    Login routes are synchronous, so Starlette runs them in its threadpool and
+    several requests can check the limiter at the same time. Every mutation
+    therefore happens under a :class:`threading.Lock`, and
+    :meth:`try_acquire` counts the attempt before the caller verifies the
+    password, so parallel requests cannot all pass the check first.
+
+    Expired timestamps are pruned on every call and empty keys are dropped, so
+    memory stays bounded by the number of distinct keys seen within one window.
     """
 
     def __init__(
@@ -356,6 +407,7 @@ class LoginRateLimiter:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
         self._clock = clock
+        self._lock = threading.Lock()
         self._failures: dict[str, list[float]] = {}
 
     @staticmethod
@@ -363,7 +415,8 @@ class LoginRateLimiter:
         """Return the canonical ``ip|email`` limiter key."""
         return f"{ip}|{email.lower()}"
 
-    def _purge(self) -> None:
+    def _purge_locked(self) -> None:
+        """Drop timestamps older than the window. Caller holds the lock."""
         cutoff = self._clock() - self.window_seconds
         for key in list(self._failures):
             kept = [stamp for stamp in self._failures[key] if stamp > cutoff]
@@ -372,16 +425,23 @@ class LoginRateLimiter:
             else:
                 del self._failures[key]
 
-    def allow(self, key: str) -> bool:
-        """Whether ``key`` has attempts left in the current window."""
-        self._purge()
-        return len(self._failures.get(key, [])) < self.max_attempts
+    def try_acquire(self, key: str) -> bool:
+        """Count one attempt for ``key`` if the window still has room.
 
-    def record_failure(self, key: str) -> None:
-        """Record one failed attempt for ``key``."""
-        self._purge()
-        self._failures.setdefault(key, []).append(self._clock())
+        Returns ``False`` without recording anything when ``key`` already has
+        ``max_attempts`` attempts in the current window. A successful
+        acquisition records the attempt immediately; the caller resets the key
+        after a successful login.
+        """
+        with self._lock:
+            self._purge_locked()
+            stamps = self._failures.setdefault(key, [])
+            if len(stamps) >= self.max_attempts:
+                return False
+            stamps.append(self._clock())
+            return True
 
     def reset(self, key: str) -> None:
-        """Forget every recorded failure for ``key``."""
-        self._failures.pop(key, None)
+        """Forget every recorded attempt for ``key``."""
+        with self._lock:
+            self._failures.pop(key, None)

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session as DbSession
@@ -28,6 +30,7 @@ from hub_web.dependencies import get_current_user
 from hub_web.main import create_app
 from hub_web.models import Session as LoginSession
 from hub_web.models import User
+from hub_web.routes import stream as stream_module
 from hub_web.routes.events import sse_events
 from hub_web.state import LiveState
 
@@ -63,6 +66,28 @@ class FakeLiveState:
             if self.infinite:
                 while True:
                     await asyncio.sleep(0)
+        finally:
+            self.unsubscribed += 1
+
+
+class PacedLiveState(FakeLiveState):
+    """Yield a bounded, paced event stream so a revoked stream can be observed."""
+
+    def __init__(self, *, count: int = 200, delay: float = 0.01) -> None:
+        super().__init__([], infinite=False)
+        self.count = count
+        self.delay = delay
+        self.completed = False
+
+    async def subscribe(
+        self, last_event_id: int | None = None
+    ) -> AsyncIterator[tuple[int, Payload]]:
+        self.received.append(last_event_id)
+        try:
+            for index in range(self.count):
+                yield index, {"type": "heartbeat", "index": index}
+                await asyncio.sleep(self.delay)
+            self.completed = True
         finally:
             self.unsubscribed += 1
 
@@ -246,7 +271,9 @@ def test_events_route_rejects_expired_session(tmp_path: Path) -> None:
             )
             db.add(user)
             db.commit()
-            record = create_session(db, user, ip="", user_agent="", ttl_seconds=3600)
+            record = create_session(
+                db, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+            )
             row = db.get(LoginSession, record.token_hash)
             assert row is not None
             row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -277,7 +304,9 @@ def test_events_route_allows_authenticated_viewer(tmp_path: Path) -> None:
             )
             db.add(viewer)
             db.commit()
-            record = create_session(db, viewer, ip="", user_agent="", ttl_seconds=3600)
+            record = create_session(
+                db, viewer, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+            )
 
         client.cookies.set(SESSION_COOKIE, record.token)
         with client.stream("GET", "/api/events") as response:
@@ -290,3 +319,46 @@ def test_events_route_allows_authenticated_viewer(tmp_path: Path) -> None:
     assert "event: project.updated" in body
     assert fake.received == [None]
     assert fake.unsubscribed == 1
+
+
+def test_events_stream_closes_when_session_is_revoked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stream_module, "SESSION_REVALIDATE_SECONDS", 0.1)
+    fake = PacedLiveState(count=200, delay=0.01)
+    client, engine, factory = _db_client(tmp_path, fake)
+    try:
+        with factory() as db:
+            user = User(
+                email="user@example.com",
+                name="User",
+                password_hash="hash",
+                role="admin",
+                language="en",
+                active=True,
+                must_change_password=False,
+            )
+            db.add(user)
+            db.commit()
+            record = create_session(
+                db, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+            )
+
+        client.cookies.set(SESSION_COOKIE, record.token)
+        started = time.monotonic()
+        with client.stream("GET", "/api/events") as response:
+            assert response.status_code == 200
+            with factory() as db:
+                row = db.get(LoginSession, record.token_hash)
+                assert row is not None
+                row.revoked_at = datetime.now(UTC)
+                db.commit()
+            body = "".join(response.iter_text())
+        elapsed = time.monotonic() - started
+    finally:
+        engine.dispose()
+
+    assert fake.completed is False
+    assert fake.unsubscribed == 1
+    assert body.count("event: heartbeat") < fake.count
+    assert elapsed < 1.5

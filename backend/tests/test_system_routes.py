@@ -6,6 +6,7 @@ file. No Docker, ddev or Unix socket is touched.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ from hub_web.agent_client import AgentClient, AgentUnavailable
 from hub_web.auth import hash_password
 from hub_web.config import Settings
 from hub_web.db import create_all, create_engine_from_settings, get_db
-from hub_web.main import create_app
+from hub_web.main import create_app, warn_if_exposed
 from hub_web.models import User
 
 PASSWORD = "correct horse battery"
@@ -71,6 +72,7 @@ def env(tmp_path: Path) -> Iterator[Env]:
         session_ttl_seconds=3600,
         allowed_ips="192.168.1.0/24",
         public_url="https://hub.example.com",
+        cookie_secure=False,
     )
     engine = create_engine_from_settings(settings)
     create_all(engine)
@@ -129,6 +131,7 @@ def test_system_info_agent_ok_returns_versions_and_settings(env: Env) -> None:
         "agent": "ok",
         "ip_filter_enabled": True,
         "public_url": "https://hub.example.com",
+        "exposure_warning": False,
         "ddev_version": "v1.25.5",
         "docker_version": "29.1.2",
         "os": "Docker Desktop",
@@ -172,6 +175,54 @@ def test_system_info_without_agent_is_down(env: Env) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["agent"] == "down"
     assert env.agent.calls == 0
+
+
+def test_system_info_reports_exposure_warning_without_allowlist(env: Env) -> None:
+    _seed_user(env)
+    _login(env.client)
+    env.app.state.settings.allowed_ips = ""
+    env.app.state.settings.public_url = "https://hub.example.com"
+
+    response = env.client.get("/api/system/info")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ip_filter_enabled"] is False
+    assert body["public_url"] == "https://hub.example.com"
+    assert body["exposure_warning"] is True
+
+
+def test_system_info_has_no_exposure_warning_for_local_urls(env: Env) -> None:
+    _seed_user(env)
+    _login(env.client)
+    env.app.state.settings.allowed_ips = ""
+    env.app.state.settings.public_url = "https://ddev-hub.ddev.site"
+
+    response = env.client.get("/api/system/info")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["exposure_warning"] is False
+
+
+def test_warn_if_exposed_logs_a_warning_only_when_exposed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    test_logger = logging.getLogger("hub_web.exposure_test")
+    exposed = Settings(allowed_ips="", public_url="https://hub.example.com")
+    with caplog.at_level(logging.WARNING, logger=test_logger.name):
+        warn_if_exposed(exposed, log=test_logger)
+
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "HUB_ALLOWED_IPS" in warnings[0].getMessage()
+    assert "VPN" in warnings[0].getMessage()
+
+    caplog.clear()
+    safe = Settings(allowed_ips="", public_url="https://ddev-hub.ddev.site")
+    with caplog.at_level(logging.WARNING, logger=test_logger.name):
+        warn_if_exposed(safe, log=test_logger)
+
+    assert [record for record in caplog.records if record.levelno == logging.WARNING] == []
 
 
 def test_system_info_requires_authentication(env: Env) -> None:

@@ -1,4 +1,9 @@
 import "@testing-library/jest-dom/vitest";
+import { configure } from "@testing-library/react";
+
+// Allow generous polling for async assertions under loaded container/CI runs;
+// longer than Testing Library's 1000ms default but still bounded.
+configure({ asyncUtilTimeout: 3000 });
 
 Object.defineProperty(window, "scrollTo", {
   writable: true,

@@ -8,7 +8,9 @@ limiter and writes the cookies described in SPECS §7.4.
 Invariants:
 
 - login never reveals whether an email exists: unknown, inactive and wrong
-  password all produce the same 401 ``web.invalid_credentials``;
+  password all produce the same 401 ``web.invalid_credentials``, and an argon2
+  verification always runs (against a dummy hash for unknown or inactive
+  accounts) so response timing cannot be used to enumerate accounts;
 - the CSRF token is only delivered in the non-HttpOnly ``hub_csrf`` cookie,
   never duplicated in the JSON body;
 - authenticated responses carry ``Cache-Control: no-store`` so a proxy or the
@@ -28,6 +30,7 @@ from sqlalchemy.orm import Session as DbSession
 
 from ..audit import record_audit
 from ..auth import (
+    DUMMY_PASSWORD_HASH,
     PERMISSIONS,
     LoginRateLimiter,
     clear_auth_cookies,
@@ -42,6 +45,7 @@ from ..db import get_db
 from ..dependencies import (
     client_ip,
     get_current_user,
+    get_ip_rate_limiter,
     get_optional_user,
     get_rate_limiter,
 )
@@ -116,11 +120,15 @@ def _settings(request: Request) -> Settings:
 def is_secure_request(request: Request, settings: Settings) -> bool:
     """Whether the auth cookies must carry ``Secure``.
 
-    An explicit ``HUB_COOKIE_SECURE`` wins; otherwise the request is secure
-    when the proxy forwarded HTTPS or the connection itself is HTTPS.
+    Precedence: an explicit ``HUB_COOKIE_SECURE`` wins; otherwise an HTTPS
+    ``HUB_PUBLIC_URL`` is authoritative (nginx is the only entry point);
+    otherwise the request is secure when the proxy forwarded HTTPS or the
+    connection itself is HTTPS.
     """
     if settings.cookie_secure is not None:
         return settings.cookie_secure
+    if settings.public_url.strip().lower().startswith("https://"):
+        return True
     forwarded = request.headers.get("x-forwarded-proto", "")
     proto = forwarded.split(",", 1)[0].strip().lower()
     return proto == "https" or request.url.scheme == "https"
@@ -178,16 +186,28 @@ def login(
     credentials: LoginRequest,
     db: Annotated[DbSession, Depends(get_db)],
     limiter: Annotated[LoginRateLimiter, Depends(get_rate_limiter)],
+    ip_limiter: Annotated[LoginRateLimiter, Depends(get_ip_rate_limiter)],
     ip: Annotated[str, Depends(client_ip)],
 ) -> JSONResponse:
     """Authenticate a user and install the session and CSRF cookies.
 
-    Rate limiting is scoped to ``ip|email`` and checked before the lookup, so
-    a blocked pair never reaches the database. Successful logins reset the
-    counter. There is no CSRF check here: the user has no session yet.
+    Two independent limits are counted atomically before the database lookup
+    and the password verification: one per ``ip|email`` pair and one per IP
+    alone (so a password-spraying attack across many emails is bounded too).
+    A blocked request never reaches the database or argon2. A successful login
+    resets both keys. There is no CSRF check here: the user has no session yet.
+
+    Exactly one argon2 verification runs per attempt. When the user is missing
+    or inactive the check uses :data:`hub_web.auth.DUMMY_PASSWORD_HASH`, so the
+    work (and therefore the response time) does not reveal whether an account
+    exists; the outcome is invalid in both cases.
     """
-    key = limiter.key(ip, credentials.email)
-    if not limiter.allow(key):
+    pair_key = limiter.key(ip, credentials.email)
+    # Both attempts are counted, and counted before verification, so parallel
+    # requests cannot all pass the check before the first failure is recorded.
+    ip_allowed = ip_limiter.try_acquire(ip)
+    pair_allowed = limiter.try_acquire(pair_key)
+    if not ip_allowed or not pair_allowed:
         record_audit(
             db,
             user_id=None,
@@ -202,12 +222,12 @@ def login(
         return response
 
     user = db.scalar(select(User).where(func.lower(User.email) == credentials.email))
-    if (
-        user is None
-        or not user.active
-        or not verify_password(user.password_hash, credentials.password)
-    ):
-        limiter.record_failure(key)
+    # Always verify exactly one argon2 hash: an unknown or inactive account
+    # uses the module dummy hash so the response time does not reveal whether
+    # the email exists. The result is invalid in those two cases regardless.
+    password_hash = user.password_hash if user is not None and user.active else DUMMY_PASSWORD_HASH
+    verified = verify_password(password_hash, credentials.password)
+    if user is None or not user.active or not verified:
         record_audit(
             db,
             user_id=user.id if user is not None else None,
@@ -220,7 +240,8 @@ def login(
         raise ApiError(401, INVALID_CREDENTIALS, "invalid credentials")
 
     settings = _settings(request)
-    limiter.reset(key)
+    limiter.reset(pair_key)
+    ip_limiter.reset(ip)
     user.last_login_at = datetime.now(UTC)
     db.commit()
 
@@ -230,6 +251,7 @@ def login(
         ip=ip,
         user_agent=request.headers.get("user-agent", ""),
         ttl_seconds=settings.session_ttl_seconds,
+        max_age_seconds=settings.session_max_age_seconds,
     )
     record_audit(
         db,

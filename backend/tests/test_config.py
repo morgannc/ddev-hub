@@ -27,6 +27,7 @@ def test_defaults() -> None:
     assert settings.agent_token_file == Path("/run/hub/token")
     assert settings.agent_timeout_seconds == 30.0
     assert settings.session_ttl_seconds == 12 * 60 * 60
+    assert settings.session_max_age_seconds == 7 * 24 * 60 * 60
     assert settings.job_concurrency == 2
     assert settings.cookie_secure is None
     assert settings.log_level == "INFO"
@@ -44,6 +45,7 @@ def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HUB_AGENT_TOKEN_FILE", "/tmp/token")
     monkeypatch.setenv("HUB_AGENT_TIMEOUT_SECONDS", "2.5")
     monkeypatch.setenv("HUB_SESSION_TTL", "7d")
+    monkeypatch.setenv("HUB_SESSION_MAX_AGE", "24h")
     monkeypatch.setenv("HUB_JOB_CONCURRENCY", "4")
     monkeypatch.setenv("HUB_COOKIE_SECURE", "true")
     monkeypatch.setenv("HUB_LOG_LEVEL", "DEBUG")
@@ -58,6 +60,7 @@ def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.agent_token_file == Path("/tmp/token")
     assert settings.agent_timeout_seconds == 2.5
     assert settings.session_ttl_seconds == 7 * 24 * 60 * 60
+    assert settings.session_max_age_seconds == 24 * 60 * 60
     assert settings.job_concurrency == 4
     assert settings.cookie_secure is True
     assert settings.log_level == "DEBUG"
@@ -83,10 +86,52 @@ def test_cookie_secure_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings().cookie_secure is False
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("0", False),
+        ("false", False),
+        ("FALSE", False),
+    ],
+)
+def test_cookie_secure_parses_explicit_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool
+) -> None:
+    monkeypatch.setenv("HUB_COOKIE_SECURE", raw)
+
+    assert Settings().cookie_secure is expected
+
+
 def test_ip_filter_is_disabled_for_blank_value(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HUB_ALLOWED_IPS", "   ")
 
     assert Settings().ip_filter_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("allowed_ips", "public_url", "expected"),
+    [
+        ("", "https://hub.example.com", True),
+        ("", "http://192.0.2.10:8080", True),
+        ("", "HTTPS://HUB.EXAMPLE.COM/path", True),
+        ("", "https://localhost", False),
+        ("", "http://127.0.0.1:8088", False),
+        ("", "http://[::1]:8088", False),
+        ("", "https://ddev-hub.ddev.site", False),
+        ("", "https://my-hub.ddev.site:8443", False),
+        ("192.168.1.0/24", "https://hub.example.com", False),
+        ("", "not a url", False),
+        ("", "https://hub.example.com:not-a-port", False),
+        ("", "", False),
+    ],
+)
+def test_exposure_warning(allowed_ips: str, public_url: str, expected: bool) -> None:
+    settings = Settings(allowed_ips=allowed_ips, public_url=public_url)
+
+    assert settings.exposure_warning is expected
 
 
 @pytest.mark.parametrize("value", ["de", "", "english"])
@@ -128,6 +173,35 @@ def test_session_ttl_invalid_value_raises_clear_error(
     monkeypatch.setenv("HUB_SESSION_TTL", raw)
 
     with pytest.raises(ValidationError, match="HUB_SESSION_TTL"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("7d", 7 * 24 * 60 * 60),
+        ("24h", 24 * 60 * 60),
+        ("90", 90),
+    ],
+)
+def test_session_max_age_parsing(monkeypatch: pytest.MonkeyPatch, raw: str, expected: int) -> None:
+    monkeypatch.setenv("HUB_SESSION_MAX_AGE", raw)
+
+    assert Settings().session_max_age_seconds == expected
+
+
+def test_session_max_age_accepts_field_name() -> None:
+    settings = Settings.model_validate({"session_max_age_seconds": "24h"})
+    assert settings.session_max_age_seconds == 24 * 60 * 60
+
+
+@pytest.mark.parametrize("raw", ["0", "-5", "fortnight", "12x"])
+def test_session_max_age_invalid_value_raises_clear_error(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("HUB_SESSION_MAX_AGE", raw)
+
+    with pytest.raises(ValidationError, match="HUB_SESSION_MAX_AGE"):
         Settings()
 
 

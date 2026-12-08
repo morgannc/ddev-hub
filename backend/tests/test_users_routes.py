@@ -117,7 +117,9 @@ def _seed_target_session(env: Env, user_id: int) -> str:
     with env.factory() as db:
         user = db.get(User, user_id)
         assert user is not None
-        record = create_session(db, user, ip="", user_agent="", ttl_seconds=3600)
+        record = create_session(
+            db, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+        )
         return record.token
 
 

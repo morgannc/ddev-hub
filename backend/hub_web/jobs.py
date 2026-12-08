@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -275,7 +276,7 @@ class JobService:
         then every still-queued job is enqueued. The call returns immediately:
         the workers run as background tasks.
         """
-        self._settings.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._settings.jobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self._workers:
             return
         with self._session_factory() as session:
@@ -498,7 +499,7 @@ class JobService:
             action = job.type
             log_path = Path(job.log_path)
 
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         cancel_event = self._cancel_events.setdefault(job_id, asyncio.Event())
         status: str | None = None
         exit_code: int | None = None
@@ -506,7 +507,13 @@ class JobService:
         consumer: asyncio.Task[int] | None = None
         cancel_wait: asyncio.Task[bool] | None = None
         try:
-            with log_path.open("w", encoding="utf-8") as handle:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                handle = open(fd, "w", encoding="utf-8")  # noqa: SIM115 - closed below
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 consumer = asyncio.create_task(self._consume(job_id, project, action, handle))
                 cancel_wait = asyncio.create_task(cancel_event.wait())
                 await asyncio.wait(

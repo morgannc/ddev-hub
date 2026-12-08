@@ -88,6 +88,7 @@ const systemPayload: ApiSystemInfo = {
   load_average: [0.74, 0.96, 1.0],
   ip_filter_enabled: true,
   public_url: "https://ddev-hub.ddev.site",
+  exposure_warning: false,
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -255,8 +256,27 @@ describe("settings screen", () => {
     }).format(8_217_731_072 / 1e9);
     expect(rowFor("Memory")).toHaveTextContent(expectedMemory);
     expect(rowFor("IP filtering")).toHaveTextContent("Enabled");
+    expect(screen.queryByTestId("exposure-warning")).not.toBeInTheDocument();
     expect(rowFor("Listen address")).toHaveTextContent("https://ddev-hub.ddev.site");
     expect(callsTo(fetchMock, "/api/system/info")).toHaveLength(1);
+  });
+
+  it("shows the public exposure warning when the allowlist is empty", async () => {
+    installFetch({
+      system: {
+        ...systemPayload,
+        ip_filter_enabled: false,
+        public_url: "https://hub.example.com",
+        exposure_warning: true,
+      },
+    });
+    renderSettings();
+
+    fireEvent.click(await screen.findByRole("button", { name: "System" }));
+
+    const warning = await screen.findByTestId("exposure-warning");
+    expect(warning).toHaveTextContent("HUB_ALLOWED_IPS");
+    expect(warning).toHaveTextContent("VPN");
   });
 
   it("adds and removes exclusions locally, then saves them with PUT", async () => {

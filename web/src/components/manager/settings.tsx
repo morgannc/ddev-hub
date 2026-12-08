@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { t, toast } from "@/lib/i18n";
-import { KeyRound, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
+import { KeyRound, Plus, RefreshCw, Save, ShieldAlert, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PageTitle, Field, Select } from "./common";
 import { AdminGuard } from "./admin";
@@ -229,6 +229,16 @@ export function Settings() {
             <p className="text-xs text-destructive">{t("Unable to load system information.")}</p>
           ) : (
             <>
+              {system.exposure_warning && (
+                <div className="admin-banner" role="alert" data-testid="exposure-warning">
+                  <ShieldAlert />
+                  <span>
+                    {t(
+                      "This hub is reachable from a public URL with no IP filtering. Use a VPN and set HUB_ALLOWED_IPS to your VPN or office ranges before exposing it.",
+                    )}
+                  </span>
+                </div>
+              )}
               <Setting title={t("DDEV Hub")} description={system.hub_version} />
               <Setting title={t("Agent")} description={system.agent} />
               <Setting title={t("DDEV version")} description={system.ddev_version ?? "—"} />

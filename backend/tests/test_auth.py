@@ -23,6 +23,7 @@ from hub_web.auth import (
     hash_password,
     hash_token,
     resolve_session,
+    resolve_session_record,
     revoke_session,
     revoke_user_sessions,
     validate_password,
@@ -34,6 +35,8 @@ from hub_web.dependencies import get_current_user
 from hub_web.errors import ApiError, error_response
 from hub_web.models import Session as LoginSession
 from hub_web.models import User
+
+MAX_AGE = 7 * 24 * 60 * 60
 
 
 @pytest.fixture()
@@ -119,7 +122,14 @@ def test_create_session_stores_only_the_hash(db: tuple[Session, sessionmaker[Ses
     session, _factory = db
     user = _user(session)
 
-    record = create_session(session, user, ip="127.0.0.1", user_agent="pytest", ttl_seconds=3600)
+    record = create_session(
+        session,
+        user,
+        ip="127.0.0.1",
+        user_agent="pytest",
+        ttl_seconds=3600,
+        max_age_seconds=MAX_AGE,
+    )
 
     stored = session.scalars(select(LoginSession)).all()
     assert len(stored) == 1
@@ -132,15 +142,46 @@ def test_create_session_stores_only_the_hash(db: tuple[Session, sessionmaker[Ses
     assert record.expires_at > datetime.now(UTC)
 
 
+def test_create_session_clamps_initial_expiry_to_absolute_max_age(
+    db: tuple[Session, sessionmaker[Session]],
+) -> None:
+    session, _factory = db
+    user = _user(session)
+
+    record = create_session(
+        session,
+        user,
+        ip="",
+        user_agent="",
+        ttl_seconds=30 * 24 * 3600,
+        max_age_seconds=3600,
+    )
+
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    assert row.expires_at == row.created_at + timedelta(seconds=3600)
+
+
 def test_resolve_session_returns_user_and_slides_ttl(
     db: tuple[Session, sessionmaker[Session]],
 ) -> None:
     session, _factory = db
     user = _user(session)
-    record = create_session(session, user, ip="1.2.3.4", user_agent="ua", ttl_seconds=100)
-    before = record.session.expires_at
+    record = create_session(
+        session,
+        user,
+        ip="1.2.3.4",
+        user_agent="ua",
+        ttl_seconds=100,
+        max_age_seconds=MAX_AGE,
+    )
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    row.last_seen_at = datetime.now(UTC) - timedelta(seconds=120)
+    session.commit()
+    before = row.expires_at
 
-    resolved = resolve_session(session, record.token, ttl_seconds=500)
+    resolved = resolve_session(session, record.token, ttl_seconds=500, max_age_seconds=MAX_AGE)
 
     assert resolved is not None
     assert resolved.id == user.id
@@ -150,39 +191,250 @@ def test_resolve_session_returns_user_and_slides_ttl(
     assert refreshed.last_seen_at is not None
 
 
+def test_session_past_absolute_max_age_is_rejected(
+    db: tuple[Session, sessionmaker[Session]],
+) -> None:
+    session, _factory = db
+    user = _user(session)
+    record = create_session(
+        session,
+        user,
+        ip="",
+        user_agent="",
+        ttl_seconds=3600,
+        max_age_seconds=3600,
+    )
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    now = datetime.now(UTC)
+    row.created_at = now - timedelta(seconds=3601)
+    row.expires_at = now + timedelta(seconds=3600)
+    session.commit()
+
+    assert (
+        resolve_session_record(session, record.token, ttl_seconds=3600, max_age_seconds=3600)
+        is None
+    )
+    assert resolve_session(session, record.token, ttl_seconds=3600, max_age_seconds=3600) is None
+
+
+def test_expires_at_is_clamped_to_absolute_deadline(
+    db: tuple[Session, sessionmaker[Session]],
+) -> None:
+    session, _factory = db
+    user = _user(session)
+    record = create_session(
+        session,
+        user,
+        ip="",
+        user_agent="",
+        ttl_seconds=MAX_AGE,
+        max_age_seconds=MAX_AGE,
+    )
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    now = datetime.now(UTC)
+    row.created_at = now - timedelta(seconds=MAX_AGE - 300)
+    row.last_seen_at = now - timedelta(seconds=120)
+    row.expires_at = now + timedelta(seconds=1000)
+    session.commit()
+
+    assert (
+        resolve_session_record(session, record.token, ttl_seconds=MAX_AGE, max_age_seconds=MAX_AGE)
+        is not None
+    )
+
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    assert row.expires_at == row.created_at + timedelta(seconds=MAX_AGE)
+
+
 def test_unknown_revoked_expired_and_inactive_yield_none(
     db: tuple[Session, sessionmaker[Session]],
 ) -> None:
     session, _factory = db
     user = _user(session)
-    record = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+    record = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
 
-    assert resolve_session(session, "unknown-token", ttl_seconds=3600) is None
+    assert (
+        resolve_session(session, "unknown-token", ttl_seconds=3600, max_age_seconds=MAX_AGE) is None
+    )
 
     assert revoke_session(session, record.token) is True
-    assert resolve_session(session, record.token, ttl_seconds=3600) is None
+    assert resolve_session(session, record.token, ttl_seconds=3600, max_age_seconds=MAX_AGE) is None
 
-    second = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+    second = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
     row = session.get(LoginSession, second.token_hash)
     assert row is not None
     row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     session.commit()
-    assert resolve_session(session, second.token, ttl_seconds=3600) is None
+    assert resolve_session(session, second.token, ttl_seconds=3600, max_age_seconds=MAX_AGE) is None
 
     inactive = _user(session, email="inactive@example.com", active=False)
-    third = create_session(session, inactive, ip="", user_agent="", ttl_seconds=3600)
-    assert resolve_session(session, third.token, ttl_seconds=3600) is None
+    third = create_session(
+        session, inactive, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    assert resolve_session(session, third.token, ttl_seconds=3600, max_age_seconds=MAX_AGE) is None
+
+
+def test_resolve_session_record_without_touch_keeps_timestamps(
+    db: tuple[Session, sessionmaker[Session]],
+) -> None:
+    session, _factory = db
+    user = _user(session)
+    record = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=100, max_age_seconds=MAX_AGE
+    )
+
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    row.last_seen_at = datetime.now(UTC) - timedelta(seconds=120)
+    session.commit()
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    before_seen = row.last_seen_at
+    before_expires = row.expires_at
+
+    resolved = resolve_session_record(
+        session, record.token, ttl_seconds=9999, max_age_seconds=MAX_AGE, touch=False
+    )
+
+    assert resolved is not None
+    assert resolved[1].id == user.id
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    assert row.last_seen_at == before_seen
+    assert row.expires_at == before_expires
+
+
+def test_touch_is_throttled_to_one_write_per_interval(
+    db: tuple[Session, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, _factory = db
+    user = _user(session)
+    record = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    first_seen = row.last_seen_at
+    first_expires = row.expires_at
+
+    commits: list[int] = []
+    original_commit = session.commit
+
+    def counting_commit() -> None:
+        commits.append(1)
+        original_commit()
+
+    monkeypatch.setattr(session, "commit", counting_commit)
+
+    assert (
+        resolve_session_record(session, record.token, ttl_seconds=3600, max_age_seconds=MAX_AGE)
+        is not None
+    )
+    assert (
+        resolve_session_record(session, record.token, ttl_seconds=3600, max_age_seconds=MAX_AGE)
+        is not None
+    )
+    assert commits == []
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    assert row.last_seen_at == first_seen
+    assert row.expires_at == first_expires
+
+    aged = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=120)
+    row.last_seen_at = aged
+    original_commit()
+
+    assert (
+        resolve_session_record(session, record.token, ttl_seconds=3600, max_age_seconds=MAX_AGE)
+        is not None
+    )
+    assert commits == [1]
+    session.expire_all()
+    row = session.get(LoginSession, record.token_hash)
+    assert row is not None
+    assert row.last_seen_at > aged
+    assert row.expires_at > first_expires
+
+
+def test_resolve_session_record_without_touch_rejects_invalid_sessions(
+    db: tuple[Session, sessionmaker[Session]],
+) -> None:
+    session, _factory = db
+    user = _user(session)
+
+    assert (
+        resolve_session_record(session, "", ttl_seconds=3600, max_age_seconds=MAX_AGE, touch=False)
+        is None
+    )
+    assert (
+        resolve_session_record(
+            session, "unknown-token", ttl_seconds=3600, max_age_seconds=MAX_AGE, touch=False
+        )
+        is None
+    )
+
+    revoked = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    assert revoke_session(session, revoked.token) is True
+    assert (
+        resolve_session_record(
+            session, revoked.token, ttl_seconds=3600, max_age_seconds=MAX_AGE, touch=False
+        )
+        is None
+    )
+
+    expired = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    expired_row = session.get(LoginSession, expired.token_hash)
+    assert expired_row is not None
+    expired_row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    session.commit()
+    assert (
+        resolve_session_record(
+            session, expired.token, ttl_seconds=3600, max_age_seconds=MAX_AGE, touch=False
+        )
+        is None
+    )
+
+    inactive = _user(session, email="inactive@example.com", active=False)
+    disabled = create_session(
+        session, inactive, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    assert (
+        resolve_session_record(
+            session, disabled.token, ttl_seconds=3600, max_age_seconds=MAX_AGE, touch=False
+        )
+        is None
+    )
 
 
 def test_revoke_user_sessions(db: tuple[Session, sessionmaker[Session]]) -> None:
     session, _factory = db
     user = _user(session)
-    first = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
-    create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+    first = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
+    create_session(session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE)
 
     assert revoke_user_sessions(session, user.id) == 2
     assert revoke_user_sessions(session, user.id) == 0
-    assert resolve_session(session, first.token, ttl_seconds=3600) is None
+    assert resolve_session(session, first.token, ttl_seconds=3600, max_age_seconds=MAX_AGE) is None
 
 
 def _build_app(factory: sessionmaker[Session], settings: Settings) -> FastAPI:
@@ -219,7 +471,9 @@ def test_get_current_user_with_valid_cookie(
 ) -> None:
     session, factory = db
     user = _user(session)
-    record = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+    record = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
     settings = Settings(database_url=f"sqlite:///{tmp_path / 'hub.db'}")
     client = TestClient(_build_app(factory, settings))
     client.cookies.set(SESSION_COOKIE, record.token)
@@ -253,7 +507,9 @@ def test_get_current_user_with_expired_cookie(
 ) -> None:
     session, factory = db
     user = _user(session)
-    record = create_session(session, user, ip="", user_agent="", ttl_seconds=3600)
+    record = create_session(
+        session, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=MAX_AGE
+    )
     row = session.get(LoginSession, record.token_hash)
     assert row is not None
     row.expires_at = datetime.now(UTC) - timedelta(seconds=1)

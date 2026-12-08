@@ -633,8 +633,10 @@ response:
 Permission `audit.view` (**Admin**). Same filters, all rows, sorted `at ASC`.
 `200` response `text/csv; charset=utf-8` with
 `Content-Disposition: attachment; filename="ddev-hub-audit.csv"`. Columns:
-`at, user_id, user_email, ip, action, target, result, details`. Errors: `401`,
-`403`, `422`.
+`at, user_id, user_email, ip, action, target, result, details`. Exported text
+cells starting with `=`, `+`, `-`, `@`, a tab or a carriage return are prefixed
+with an apostrophe to prevent spreadsheet formula injection; the JSON API
+response is unchanged. Errors: `401`, `403`, `422`.
 
 ## 13. Settings
 

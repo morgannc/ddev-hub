@@ -66,9 +66,9 @@ Stable codes:
 | Code | HTTP | Meaning |
 |---|---|---|
 | `agent.unauthorized` | 401 | Missing, empty, unreadable or incorrect token |
-| `agent.not_found` | 404 | Unknown path, invalid project name, missing project (read routes, logs), unknown action |
-| `agent.project_not_found` | 404 | Invalid action target or target absent from the current registry |
-| `agent.project_forbidden` | 403 | Refused target: `self` project, `outside_root`, or outside `HUB_AGENT_ALLOWED_PROJECTS` |
+| `agent.not_found` | 404 | Unknown path, missing read-only project (`GET /v1/projects/{name}`), unknown action |
+| `agent.project_not_found` | 404 | Invalid target or target absent from the current registry (actions and logs) |
+| `agent.project_forbidden` | 403 | Refused target: `self` project or `outside_root` (actions and logs), or outside `HUB_AGENT_ALLOWED_PROJECTS` (actions only) |
 | `agent.project_busy` | 409 | An action is already in progress for this project |
 
 Special case: query parameter validation errors (`Query`) are emitted by
@@ -88,6 +88,10 @@ Examples:
 Action evaluation order: **token** → **name + registry presence** (404) → **self /
 `outside_root` / allowlist** (403) → **project lock reservation** (409) → stream start.
 
+Read evaluation order (`GET /v1/projects/{name}/logs`): **token** → **query
+parameters** (422) → **name + registry presence** (404) → **self / `outside_root`**
+(403) → stream start. The allowlist is **not** applied to reads.
+
 ---
 
 ## 3. The ten routes
@@ -101,7 +105,7 @@ Action evaluation order: **token** → **name + registry presence** (404) → **
 | 5 | `POST` | `/v1/projects/{name}/start` | token | NDJSON stream | 401, 404 `agent.project_not_found`, 403 `agent.project_forbidden`, 409 `agent.project_busy` |
 | 6 | `POST` | `/v1/projects/{name}/stop` | token | NDJSON stream | same as 5 |
 | 7 | `POST` | `/v1/projects/{name}/restart` | token | NDJSON stream | same as 5 |
-| 8 | `GET` | `/v1/projects/{name}/logs?service=web&tail=200` | token | NDJSON follow stream | 401, 404 `agent.not_found`, 422 |
+| 8 | `GET` | `/v1/projects/{name}/logs?service=web&tail=200` | token | NDJSON follow stream | 401, 404 `agent.project_not_found`, 403 `agent.project_forbidden`, 422 |
 | 9 | `GET` | `/v1/events` | token | NDJSON event stream | 401 |
 | 10 | `POST` | `/v1/rescan` | token | `{"status":"ok","count":<int>}` | 401 |
 
@@ -126,8 +130,10 @@ Notes:
   from the cache returns `agent.not_found` (404).
 - `POST /v1/projects/{name}/start|stop|restart`: validation errors occur **before**
   the stream opens, therefore with a real HTTP status and a real JSON envelope.
-- `GET /v1/projects/{name}/logs`: reads are allowed on **all** projects, including `self`,
-  `outside_root` and outside the allowlist; the service is validated and the logs are followed.
+- `GET /v1/projects/{name}/logs`: the same name/registry/`self`/`outside_root` refusals
+  as actions apply (404 for an invalid or unknown name, 403 for `self` or `outside_root`);
+  the `HUB_AGENT_ALLOWED_PROJECTS` allowlist is **not** applied to reads. The service is
+  validated and the logs are followed.
 - `POST /v1/rescan`: reloads the host registry and recomputes project status from Docker. It is a
   lightweight pass: Docker `stats` and `ddev describe` stay on the background loops, so the call
   answers quickly on a host with many projects. The startup skeleton is already published, and
@@ -332,6 +338,10 @@ End of command:
 - Executed command: `ddev <action>` (`start`, `stop` or `restart` only), with
   `cwd = approot` of the project and `DDEV_NONINTERACTIVE=true` in the environment.
 - Launched via `asyncio.create_subprocess_exec`, **argument list**, **never a shell**.
+- Because it runs with `cwd = approot`, `ddev start`/`restart` executes the project's own
+  `.ddev` configuration (hooks, compose overrides, `web-build/Dockerfile`) with the agent's
+  privileges. Only trusted projects should be managed; see the managed project trust model in
+  `docs/ARCHITECTURE.md` §1.3.
 - All output lines are emitted, then **a single** `exit` event with the `ddev` process
   code.
 - **Timeout**: 10 minutes (`action_timeout_seconds=600`). On expiry, the process receives
@@ -364,7 +374,9 @@ End of command:
   stops or the client disconnects.
 - No action lock is taken: logs can be followed during a `start`/`stop`/`restart`.
 - On disconnect, SIGTERM then SIGKILL after 10 s; no `exit` is delivered then.
-- An invalid project name or one absent from the registry returns **404** `agent.not_found`.
+- An invalid project name or one absent from the registry returns **404**
+  `agent.project_not_found`; the `self` project or an `outside_root` entry returns **403**
+  `agent.project_forbidden`. These checks run before the stream opens.
 
 ---
 
@@ -428,14 +440,15 @@ Disconnection removes the subscriber and its queue.
 
 1. **Project name** validated by `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$` **and** present in the current
    registry (`/mnt/ddev-host-config/project_list.yaml`, read-only host copy), otherwise 404.
-2. **`self` project** (`DDEV_SITENAME`, default `ddev-hub`): actions always refused (403).
-   Reads (`/v1/projects`, `/v1/projects/{name}`, logs) remain possible.
+2. **`self` project** (`DDEV_SITENAME`, default `ddev-hub`): actions and log reads are
+   always refused (403). `GET /v1/projects` and `GET /v1/projects/{name}` remain possible.
 3. **`outside_root`**: a project whose approot is missing, relative or outside `HUB_PROJECTS_ROOT`
-   cannot be started/stopped/restarted (403). It remains visible and readable.
+   cannot be started/stopped/restarted or have its logs read (403). It remains visible through
+   the list and detail reads.
 4. **Allowlist** `HUB_AGENT_ALLOWED_PROJECTS` (comma-separated list):
    - absent or empty → all actions are allowed (subject to rules 1–3);
    - set → only actions on these projects are accepted; the others return 403.
-     **Reads remain allowed on all projects.**
+     **Reads, including log reads, remain allowed on all projects** (subject to rules 1–3).
 5. **One order at a time per project**: `start`/`stop`/`restart` reserve the project before
    opening the stream; a second concurrent order returns 409. Logs do not use this lock.
 6. **Timeout** of 10 minutes on actions; **SIGTERM then SIGKILL after 10 s** on expiry,

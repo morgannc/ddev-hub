@@ -13,7 +13,6 @@ database failure surfaces as a 500 ``web.internal_error``.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
@@ -24,10 +23,9 @@ from .config import Settings
 from .db import create_engine_from_settings
 from .errors import INTERNAL_ERROR, VALIDATION_ERROR, ApiError
 from .models import Setting
+from .validation import is_valid_project_name
 
 EXCLUDED_PROJECTS_KEY = "excluded_projects"
-
-_PROJECT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +34,7 @@ def _validated_names(names: Iterable[str]) -> set[str]:
     """Return the unique project names, or raise a 422 on the first invalid one."""
     validated: set[str] = set()
     for name in names:
-        if not isinstance(name, str) or _PROJECT_NAME_RE.fullmatch(name) is None:
+        if not isinstance(name, str) or not is_valid_project_name(name):
             raise ApiError(
                 422,
                 VALIDATION_ERROR,
@@ -113,7 +111,7 @@ def load_excluded_projects(settings: Settings) -> set[str]:
     names: set[str] = set()
     ignored = 0
     for item in value:
-        if isinstance(item, str) and _PROJECT_NAME_RE.fullmatch(item):
+        if isinstance(item, str) and is_valid_project_name(item):
             names.add(item)
         else:
             ignored += 1

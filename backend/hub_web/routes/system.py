@@ -36,6 +36,7 @@ class SystemInfo(BaseModel):
     agent: Literal["ok", "down"]
     ip_filter_enabled: bool
     public_url: str
+    exposure_warning: bool
     ddev_version: str | None = None
     docker_version: str | None = None
     os: str | None = None
@@ -95,6 +96,7 @@ async def system_info(
             agent="down",
             ip_filter_enabled=settings.ip_filter_enabled,
             public_url=settings.public_url,
+            exposure_warning=settings.exposure_warning,
         )
 
     try:
@@ -106,6 +108,7 @@ async def system_info(
             agent="down",
             ip_filter_enabled=settings.ip_filter_enabled,
             public_url=settings.public_url,
+            exposure_warning=settings.exposure_warning,
         )
 
     return SystemInfo(
@@ -113,6 +116,7 @@ async def system_info(
         agent="ok",
         ip_filter_enabled=settings.ip_filter_enabled,
         public_url=settings.public_url,
+        exposure_warning=settings.exposure_warning,
         ddev_version=_text(info.get("ddev_version")),
         docker_version=_text(info.get("docker_version")),
         os=_text(info.get("os")),

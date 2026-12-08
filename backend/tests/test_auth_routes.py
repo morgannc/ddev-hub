@@ -7,7 +7,9 @@ ddev and no real Unix socket is touched.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,6 +79,8 @@ def env(tmp_path: Path) -> Iterator[Env]:
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'hub.db'}",
         session_ttl_seconds=3600,
+        public_url="http://hub.test",
+        cookie_secure=None,
     )
     engine = create_engine_from_settings(settings)
     create_all(engine)
@@ -224,6 +228,71 @@ def test_login_failures_share_one_message_and_set_no_cookie(env: Env) -> None:
         assert "set-cookie" not in response.headers
 
 
+def test_login_always_verifies_password_exactly_once(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every attempt runs one argon2 verification (dummy hash when unknown)."""
+    import hub_web.routes.auth as auth_routes
+    from hub_web.auth import DUMMY_PASSWORD_HASH
+    from hub_web.auth import verify_password as real_verify
+
+    _seed(env)
+    _seed(env, email="inactive@example.com", active=False)
+
+    calls: list[tuple[str, str]] = []
+
+    def counting_verify(password_hash: str, password: str) -> bool:
+        calls.append((password_hash, password))
+        return real_verify(password_hash, password)
+
+    monkeypatch.setattr(auth_routes, "verify_password", counting_verify)
+
+    cases = [
+        ("nobody@example.com", PASSWORD, 401),
+        ("inactive@example.com", PASSWORD, 401),
+        ("admin@example.com", "wrong password", 401),
+        ("admin@example.com", PASSWORD, 200),
+    ]
+    for email, password, status_code in cases:
+        calls.clear()
+        response = env.client.post(
+            "/api/auth/login",
+            json={"email": email, "password": password},
+        )
+        assert response.status_code == status_code
+        assert len(calls) == 1, f"{email} verified {len(calls)} times"
+
+    assert calls[0][0] != DUMMY_PASSWORD_HASH
+
+
+def test_login_uses_dummy_hash_for_unknown_and_inactive(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown and inactive accounts verify against the module dummy hash."""
+    import hub_web.routes.auth as auth_routes
+    from hub_web.auth import DUMMY_PASSWORD_HASH
+
+    _seed(env)
+    _seed(env, email="inactive@example.com", active=False)
+
+    seen: list[str] = []
+
+    def recording_verify(password_hash: str, password: str) -> bool:
+        seen.append(password_hash)
+        return False
+
+    monkeypatch.setattr(auth_routes, "verify_password", recording_verify)
+
+    for email in ("nobody@example.com", "inactive@example.com"):
+        seen.clear()
+        response = env.client.post(
+            "/api/auth/login",
+            json={"email": email, "password": PASSWORD},
+        )
+        assert response.status_code == 401
+        assert seen == [DUMMY_PASSWORD_HASH]
+
+
 def test_rate_limit_five_failures_then_429_with_retry_after(env: Env) -> None:
     _seed(env)
     headers = {"X-Real-IP": "203.0.113.7"}
@@ -262,7 +331,7 @@ def test_rate_limit_resets_after_success(env: Env) -> None:
         assert response.status_code == 401
 
     _login(env, headers=headers)
-    assert env.app.state.login_rate_limiter.allow(key) is True
+    assert key not in env.app.state.login_rate_limiter._failures
 
     for _ in range(5):
         response = env.client.post(
@@ -308,6 +377,110 @@ def test_rate_limit_keys_are_independent(env: Env) -> None:
 
     assert same_pair.status_code == 429
     assert other_email.status_code == 401
+    assert other_ip.status_code == 401
+
+
+def test_concurrent_logins_cannot_bypass_rate_limit(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parallel attempts are counted before verification, so at most 5 pass."""
+    import hub_web.routes.auth as auth_routes
+
+    _seed(env)
+    verifications = 0
+    counter_lock = threading.Lock()
+
+    def counting_verify(password_hash: str, password: str) -> bool:
+        nonlocal verifications
+        with counter_lock:
+            verifications += 1
+        return False
+
+    monkeypatch.setattr(auth_routes, "verify_password", counting_verify)
+    headers = {"X-Real-IP": "203.0.113.60"}
+    barrier = threading.Barrier(20)
+
+    def attempt(_index: int) -> int:
+        barrier.wait()
+        response = env.client.post(
+            "/api/auth/login",
+            json={"email": "admin@example.com", "password": "wrong"},
+            headers=headers,
+        )
+        return int(response.status_code)
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        statuses = list(pool.map(attempt, range(20)))
+
+    assert 1 <= verifications <= 5
+    assert statuses.count(401) == verifications
+    assert 429 in statuses
+
+
+def test_prefilled_limiter_blocks_before_verification(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saturated pair limiter rejects the request without an argon2 check."""
+    import hub_web.routes.auth as auth_routes
+
+    _seed(env)
+    limiter = env.app.state.login_rate_limiter
+    key = limiter.key("203.0.113.61", "admin@example.com")
+    for _ in range(limiter.max_attempts):
+        assert limiter.try_acquire(key) is True
+
+    calls: list[str] = []
+
+    def counting_verify(password_hash: str, password: str) -> bool:
+        calls.append(password)
+        return True
+
+    monkeypatch.setattr(auth_routes, "verify_password", counting_verify)
+
+    response = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+        headers={"X-Real-IP": "203.0.113.61"},
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "900"
+    assert calls == []
+
+
+def test_per_ip_limit_is_independent_of_pair_limit(env: Env) -> None:
+    """20 failures from one IP block every email there; another IP still works."""
+    _seed(env)
+    headers = {"X-Real-IP": "198.51.100.50"}
+
+    for index in range(5):
+        for _ in range(4):
+            response = env.client.post(
+                "/api/auth/login",
+                json={"email": f"user{index}@example.com", "password": "wrong"},
+                headers=headers,
+            )
+            assert response.status_code == 401
+
+    pair_limiter = env.app.state.login_rate_limiter
+    ip_limiter = env.app.state.ip_rate_limiter
+    assert len(pair_limiter._failures["198.51.100.50|user0@example.com"]) == 4
+    assert len(ip_limiter._failures["198.51.100.50"]) == ip_limiter.max_attempts
+
+    blocked = env.client.post(
+        "/api/auth/login",
+        json={"email": "fresh@example.com", "password": "wrong"},
+        headers=headers,
+    )
+    assert blocked.status_code == 429
+    assert blocked.headers["retry-after"] == "900"
+    assert blocked.json()["error"]["code"] == "web.rate_limited"
+
+    other_ip = env.client.post(
+        "/api/auth/login",
+        json={"email": "fresh@example.com", "password": "wrong"},
+        headers={"X-Real-IP": "198.51.100.51"},
+    )
     assert other_ip.status_code == 401
 
 
@@ -402,7 +575,14 @@ def test_me_with_expired_cookie_is_anonymous(env: Env) -> None:
         db.add(user)
         db.commit()
         db.refresh(user)
-        record = create_session(db, user, ip="127.0.0.1", user_agent="pytest", ttl_seconds=3600)
+        record = create_session(
+            db,
+            user,
+            ip="127.0.0.1",
+            user_agent="pytest",
+            ttl_seconds=3600,
+            max_age_seconds=7 * 24 * 3600,
+        )
         stored = db.get(LoginSession, record.token_hash)
         assert stored is not None
         stored.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -485,6 +665,68 @@ def test_login_validation_errors(env: Env) -> None:
 
 def test_cookie_secure_follows_forwarded_proto(env: Env) -> None:
     _seed(env)
+
+    secure = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert secure.status_code == 200
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        assert "secure" in _set_cookie_header(secure, name).lower()
+
+    plain = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+    )
+    assert plain.status_code == 200
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        assert "secure" not in _set_cookie_header(plain, name).lower()
+
+
+def test_cookie_secure_explicit_flag_wins_over_inference(env: Env) -> None:
+    _seed(env)
+    settings = env.app.state.settings
+
+    settings.cookie_secure = True
+    settings.public_url = "http://hub.test"
+    forced = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+    )
+    assert forced.status_code == 200
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        assert "secure" in _set_cookie_header(forced, name).lower()
+
+    settings.cookie_secure = False
+    settings.public_url = "https://hub.test"
+    disabled = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert disabled.status_code == 200
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        assert "secure" not in _set_cookie_header(disabled, name).lower()
+
+
+def test_cookie_secure_inferred_from_https_public_url(env: Env) -> None:
+    _seed(env)
+    env.app.state.settings.public_url = "  HTTPS://hub.test  "
+
+    response = env.client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": PASSWORD},
+    )
+
+    assert response.status_code == 200
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        assert "secure" in _set_cookie_header(response, name).lower()
+
+
+def test_cookie_secure_inferred_from_forwarded_proto(env: Env) -> None:
+    _seed(env)
+    env.app.state.settings.public_url = "http://hub.test"
 
     secure = env.client.post(
         "/api/auth/login",

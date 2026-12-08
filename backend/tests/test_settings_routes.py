@@ -79,6 +79,7 @@ def env(tmp_path: Path) -> Iterator[Env]:
         session_ttl_seconds=3600,
         allowed_ips="",
         public_url="https://hub.example.com",
+        cookie_secure=False,
     )
     engine = create_engine_from_settings(settings)
     create_all(engine)

@@ -1,10 +1,12 @@
 """Authentication, closed-list and project-target validation (SPECS §5.3).
 
 The token file is re-read on every request so a rotation is picked up without
-restarting the agent. :func:`validate_action_target` is the single gate used by
-the action routes: it rejects unknown or malformed names (404), the
-hub itself, out-of-root entries and projects excluded by the optional allowlist
-(403). Nothing here launches a process; the runner is in ``ddev_runner.py``.
+restarting the agent. :func:`validate_read_target` (used by the log route) and
+:func:`validate_action_target` (used by the action routes) share the same name,
+registry, ``self`` and ``outside_root`` refusals: unknown or malformed names are
+404, the hub itself and out-of-root entries are 403. Actions additionally apply
+the optional ``HUB_AGENT_ALLOWED_PROJECTS`` allowlist. Nothing here launches a
+process; the runner is in ``ddev_runner.py``.
 """
 
 from __future__ import annotations
@@ -91,6 +93,30 @@ def is_action_allowed(settings: AgentSettings, name: str) -> bool:
     return settings.allowed_projects is None or name in settings.allowed_projects
 
 
+def validate_read_target(
+    settings: AgentSettings,
+    registry: Mapping[str, RegistryEntry],
+    name: str,
+) -> RegistryEntry:
+    """Resolve a read target, or raise the matching stable error.
+
+    Reads share the action name/registry/``self``/``outside_root`` refusals: an
+    unknown or malformed name is a 404, the hub itself and ``outside_root``
+    entries are a 403. The optional ``HUB_AGENT_ALLOWED_PROJECTS`` list is
+    **not** applied here; it restricts actions only.
+    """
+    if not is_valid_project_name(name):
+        raise ActionNotFound()
+    entry = registry.get(name)
+    if entry is None:
+        raise ActionNotFound()
+    if is_self_project(settings, name):
+        raise ActionForbidden()
+    if entry.outside_root:
+        raise ActionForbidden()
+    return entry
+
+
 def validate_action_target(
     settings: AgentSettings,
     registry: Mapping[str, RegistryEntry],
@@ -103,15 +129,7 @@ def validate_action_target(
     the optional allowlist produce a 403. The registry entry is returned only
     when every check passes.
     """
-    if not is_valid_project_name(name):
-        raise ActionNotFound()
-    entry = registry.get(name)
-    if entry is None:
-        raise ActionNotFound()
-    if is_self_project(settings, name):
-        raise ActionForbidden()
-    if entry.outside_root:
-        raise ActionForbidden()
+    entry = validate_read_target(settings, registry, name)
     if settings.allowed_projects is not None and name not in settings.allowed_projects:
         raise ActionForbidden()
     return entry

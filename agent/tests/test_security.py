@@ -20,6 +20,7 @@ from hub_agent.security import (
     is_self_project,
     is_valid_project_name,
     validate_action_target,
+    validate_read_target,
 )
 
 
@@ -162,3 +163,50 @@ def test_error_messages_and_codes_are_stable() -> None:
     assert ActionNotFound.message == "project not found"
     assert ActionForbidden.code == "agent.project_forbidden"
     assert ActionForbidden.message == "project forbidden"
+
+
+def test_read_unknown_project_is_not_found() -> None:
+    settings = make_settings()
+    registry = make_registry("alpha")
+
+    with pytest.raises(ActionNotFound):
+        validate_read_target(settings, registry, "ghost")
+
+
+def test_read_invalid_name_is_not_found() -> None:
+    settings = make_settings()
+    registry: Mapping[str, RegistryEntry] = {"bad/name": make_entry("bad/name")}
+
+    with pytest.raises(ActionNotFound):
+        validate_read_target(settings, registry, "bad/name")
+
+
+def test_read_self_project_is_forbidden() -> None:
+    settings = make_settings()
+    registry = make_registry("ddev-hub", "alpha")
+
+    with pytest.raises(ActionForbidden):
+        validate_read_target(settings, registry, "ddev-hub")
+
+
+def test_read_outside_root_is_forbidden() -> None:
+    settings = make_settings()
+    registry = {"outside": make_entry("outside", outside_root=True)}
+
+    with pytest.raises(ActionForbidden):
+        validate_read_target(settings, registry, "outside")
+
+
+def test_read_ignores_the_action_allowlist() -> None:
+    settings = make_settings(allowed_projects=frozenset({"hub-e2e"}))
+    registry = make_registry("hub-e2e", "audit")
+
+    assert validate_read_target(settings, registry, "audit").name == "audit"
+
+
+def test_read_returns_the_registry_entry() -> None:
+    settings = make_settings()
+    entry = make_entry("alpha")
+    registry = {"alpha": entry}
+
+    assert validate_read_target(settings, registry, "alpha") is entry

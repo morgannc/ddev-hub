@@ -99,7 +99,9 @@ def _authenticated(env: Env, user_id: int) -> TestClient:
     with env.factory() as db:
         user = db.get(User, user_id)
         assert user is not None
-        record = create_session(db, user, ip="", user_agent="", ttl_seconds=3600)
+        record = create_session(
+            db, user, ip="", user_agent="", ttl_seconds=3600, max_age_seconds=7 * 24 * 3600
+        )
         token = record.token
     client = TestClient(env.app)
     client.cookies.set(SESSION_COOKIE, token)
@@ -328,6 +330,85 @@ def test_csv_export_structure_order_and_filters(env: Env) -> None:
         for older_at in (BASE, BASE + timedelta(minutes=10), BASE + timedelta(minutes=20))
     ]
     assert older < newer
+
+
+def _export_rows(env: Env, admin_id: int, **params: str) -> list[list[str]]:
+    response = _authenticated(env, admin_id).get("/api/audit/export.csv", params=params)
+    assert response.status_code == 200, response.text
+    return list(csv.reader(io.StringIO(response.text)))
+
+
+def test_csv_export_neutralises_formula_in_failed_login_target(env: Env) -> None:
+    admin_id = _seed_user(env)
+
+    failed = env.client.post(
+        "/api/auth/login",
+        json={"email": "=1+1", "password": "wrong password"},
+    )
+    assert failed.status_code == 401
+
+    rows = _export_rows(env, admin_id, action="auth.login")
+    assert len(rows) == 2
+    assert rows[1][5] == "'=1+1"
+
+    api = _authenticated(env, admin_id).get("/api/audit")
+    assert api.status_code == 200, api.text
+    assert any(entry["target"] == "=1+1" for entry in api.json()["entries"])
+
+
+@pytest.mark.parametrize("char", ["=", "+", "-", "@", "\t", "\r"])
+def test_csv_export_prefixes_dangerous_leading_characters(env: Env, char: str) -> None:
+    admin_id = _seed_user(env)
+    dangerous = f"{char}1+1"
+    _seed_audit(
+        env,
+        at=BASE,
+        action=dangerous,
+        target=dangerous,
+        result=dangerous,
+        ip=dangerous,
+    )
+
+    rows = _export_rows(env, admin_id)
+
+    assert rows[1][3] == "'" + dangerous
+    assert rows[1][4] == "'" + dangerous
+    assert rows[1][5] == "'" + dangerous
+    assert rows[1][6] == "'" + dangerous
+
+
+def test_csv_export_prefixes_dangerous_user_email(env: Env) -> None:
+    admin_id = _seed_user(env)
+    dangerous_id = _seed_user(env, email="=1+1@example.com")
+    _seed_audit(env, at=BASE, action="user.create", user_id=dangerous_id)
+
+    rows = _export_rows(env, admin_id)
+
+    assert rows[1][2] == "'=1+1@example.com"
+
+
+def test_csv_export_leaves_benign_text_unchanged(env: Env) -> None:
+    admin_id = _seed_user(env)
+    _seed_audit(
+        env,
+        at=BASE,
+        action="auth.login",
+        user_id=admin_id,
+        ip="203.0.113.10",
+        target="alpha",
+        result="failure",
+        details={"reason": "invalid_credentials"},
+    )
+
+    rows = _export_rows(env, admin_id)
+
+    assert len(rows) == 2
+    assert rows[1][2] == "admin@example.com"
+    assert rows[1][3] == "203.0.113.10"
+    assert rows[1][4] == "auth.login"
+    assert rows[1][5] == "alpha"
+    assert rows[1][6] == "failure"
+    assert rows[1][7] == '{"reason":"invalid_credentials"}'
 
 
 def test_csv_export_requires_authentication_and_admin(env: Env) -> None:

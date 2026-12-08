@@ -38,6 +38,48 @@ Browser ──HTTPS──> ddev-router (wildcard) ──> [web] nginx (IP filter
 6. Project name validated by `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$` **and** present in the registry. The `ddev-hub` project (or `DDEV_SITENAME`) is always refused for actions.
 7. Agent commands via `asyncio.create_subprocess_exec` with an argument list, never a shell, `cwd=approot`.
 
+### 1.3 Managed project trust model
+
+The web/agent split protects the hub's own components, not the projects it
+manages. Once a project is managed, its own DDEV configuration is trusted.
+
+Actions are resolved by `validate_action_target` (`agent/hub_agent/security.py`:
+name, registry presence, `self`, `outside_root`, action-only allowlist) and then
+executed by `ActionRunner` (`agent/hub_agent/ddev_runner.py`) with
+`asyncio.create_subprocess_exec`, an argument list, no shell and `cwd=approot`.
+
+`ddev start` (and `restart`) executes configuration owned by the project
+directory: `.ddev/config.yaml` hooks (including `exec-host` commands and
+`post-start` `exec`), `docker-compose.*.yaml` overrides and
+`web-build/Dockerfile`. The hub does not sandbox any of it: `exec-host` hooks run
+inside the agent with the host UID/GID and its read-write projects root, while
+compose overrides (a `privileged: true` service, a `/` or Docker socket mount)
+and the Dockerfile build and run through the Docker daemon reached with the
+agent's socket, which is equivalent to host root.
+
+Consequences:
+
+- Anyone who can write to the `.ddev/` directory of a managed project can
+  execute code with the agent's host privileges when any authenticated hub user
+  triggers an action on it. A Viewer is enough: `projects.control` covers start,
+  stop and restart.
+- The hub cannot sandbox project hooks. It never inspects or rewrites `.ddev/`.
+- Treat the set of managed projects as part of the hub's trusted computing base.
+  Do not manage untrusted repositories.
+
+Recommendations:
+
+- Restrict the managed set with `HUB_AGENT_ALLOWED_PROJECTS` (CSV, empty = all).
+  The list is action-only: reads, including logs, stay available for every
+  in-root project.
+- Keep `HUB_ALLOWED_IPS` (or a VPN) in front of the browser UI so that only
+  trusted operators can trigger actions.
+
+This is a project-level trust boundary, distinct from the web/agent boundary in
+§1.1: `web` remains unprivileged and still cannot execute project configuration.
+The exposure comes from the agent running `ddev` by design, not from the web
+container.
+
 ## 2. Flows
 
 ### 2.1 Browser → … → host flow
@@ -87,8 +129,12 @@ the `hub_session` cookie. The browser opens the stream with
 method, no CSRF header is required and the session token is never placed in the
 URL. `Last-Event-ID` replays the buffered history; a 15 s `ping` and
 `X-Accel-Buffering: no` keep the stream alive through nginx.
-The project log stream and the job log stream follow the same model (session
-cookie, no plaintext token).
+Every open stream revalidates the session every 30 s without extending its
+expiry and closes when the session is revoked, exceeds the absolute
+`HUB_SESSION_MAX_AGE` lifetime, or the user is deleted or deactivated. Touch
+writes are throttled to one per session per 60 s, and a stream revalidation
+never writes at all. The project log stream and the job log stream follow the
+same model (session cookie, no plaintext token, same revalidation).
 
 ## 3. Components and tree
 
@@ -136,6 +182,7 @@ cookie, no plaintext token).
 - `audit`: `at, user_id, ip, action, target, result, details(json)`.
 - `project_meta`: tags[], owner (PUT `/api/projects/{name}/meta`, admin).
 - When web restarts, every `running` job becomes `failed` (reason `interrupted`). Job logs in `data/jobs/<id>.log`.
+- Permissions: `data/` and `data/jobs/` are `0700`, while `hub.db`, its `-wal`/`-shm` companions and the job logs are `0600`. They stay owned by the host UID that runs web commands (API, Alembic, `ddev hub-adduser`), so password hashes, sessions and the audit trail are never readable or writable by other local users.
 
 ### 3.3 Jobs
 
@@ -144,13 +191,14 @@ Queue persisted in the database, pool of `HUB_JOB_CONCURRENCY` workers, one job 
 ### 3.4 Web errors and security
 
 - API errors: `{"error": {"code": "string", "message": "string", "params": {}}}` with statuses 400/401/403/404/409/422/429/502/500. `code` = stable key translated on the frontend; `message` = English fallback.
-- Sessions: 32-byte token stored **hashed with SHA-256**, `hub_session` cookie HttpOnly, SameSite=Strict, Secure over HTTPS, sliding TTL `HUB_SESSION_TTL` (default 12h).
+- Sessions: 32-byte token stored **hashed with SHA-256**, `hub_session` cookie HttpOnly, SameSite=Strict, Secure over HTTPS, sliding TTL `HUB_SESSION_TTL` (default 12h) bounded by the absolute `HUB_SESSION_MAX_AGE` (default 7d) measured from `created_at`. A session older than the absolute deadline is rejected even when its sliding expiry is still in the future, and the stored `expires_at` is clamped to `created_at + HUB_SESSION_MAX_AGE`. `last_seen_at` / `expires_at` are refreshed at most once every 60 s per active session, so authenticated reads do not commit to SQLite on every request. nginx forwards the ddev-router's `X-Forwarded-Proto` (`map` to `$hub_fwd_proto`) instead of `$scheme`, so the API sees the real scheme; `HUB_COOKIE_SECURE` overrides the inference, which otherwise derives from an `https://` `HUB_PUBLIC_URL` then the forwarded header.
 - Passwords: minimum 12 characters, **argon2id** (argon2-cffi, default parameters at minimum).
+- Login timing: every attempt runs one argon2 verification, using a module-level random dummy hash when the account is unknown or inactive, so response time cannot be used to enumerate accounts.
 - CSRF: double submit with the `hub_csrf` cookie + `X-CSRF-Token` header on any non-GET request.
-- Rate limit: 5 attempts / 15 min per IP + email pair, IP taken from `X-Real-IP` (set by nginx, `real_ip_header X-Forwarded-For`, `real_ip_recursive on`, private Docker ranges).
-- nginx headers: HSTS if HTTPS, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, strict CSP compatible with Vite.
+- Rate limit: 5 attempts / 15 min per IP + email pair, plus a second limit of 20 attempts / 15 min per IP alone, IP taken from `X-Real-IP` (set by nginx, `real_ip_header X-Forwarded-For`, `real_ip_recursive on`, private Docker ranges). Both counters are incremented atomically under a lock before the password is verified, so parallel requests cannot bypass either limit.
+- nginx headers: HSTS if HTTPS, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, and a strict CSP with no third-party origins. Geist and Geist Mono are self-hosted from `/fonts/` under the SIL OFL (the license file ships alongside), so Google Fonts is never contacted. `.ddev/web-entrypoint.d/hub-csp.sh` generates `/etc/nginx/hub-csp.conf` at startup: production keeps `connect-src 'self'`, and the Vite HMR websocket origins (`wss://<DDEV_HOSTNAME>:5174`, `ws://localhost:5174`) are injected only when `HUB_DEV=1`.
 - Fixed Admin/Viewer RBAC, global (no per-project scope). Roles screen read-only.
-- Audit: successful/failed logins, jobs (creation/cancellation), user management, settings, project metadata. CSV export.
+- Audit: successful/failed logins, jobs (creation/cancellation), user management, settings, project metadata. CSV export; a text cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return is prefixed with an apostrophe so spreadsheet apps do not execute formula injection.
 - `web/src/lib/api.ts` never receives a hashed password or a token. No secrets in logs.
 
 ## 4. Runtime constraints
@@ -158,7 +206,7 @@ Queue persisted in the database, pool of `HUB_JOB_CONCURRENCY` workers, one job 
 - **macOS**: a project started from the hub runs without Mutagen (`performance_mode: none`). "Host" stats are those of the **Docker VM**, not the Mac. No impact on Linux.
 - **Linux server**: primary target; ddev-router wildcard, `ddev hub-domain`, IP filtering, real host paths `/proc` and `/`.
 - **WSL2**: stats = Docker VM, like macOS.
-- **`outside_root`**: only projects under `HUB_PROJECTS_ROOT` can be started. The others are shown with the `outside_root` warning and **without** action buttons.
+- **`outside_root`**: only projects under `HUB_PROJECTS_ROOT` can be started or have their logs read. The others are shown with the `outside_root` warning and **without** action buttons.
 - The agent remains a privileged component: its security relies on the closed list, name validation, the token and the absence of network exposure.
 - No fake mode in the application; doubles only in test directories.
 - No installation on the host; every check goes through `ddev hub-*` or `ddev exec`.
@@ -173,17 +221,24 @@ Queue persisted in the database, pool of `HUB_JOB_CONCURRENCY` workers, one job 
 | `docker_state.py` | Correlates DDEV containers (labels `com.ddev.platform`, `com.ddev.site-name`, `com.ddev.approot`, `com.docker.compose.service`) and computes `running`, `stopped`, `degraded`, `starting`, `stopping`, `missing`. |
 | `docker_events.py` | Listens to Docker events filtered on the DDEV label and coalesces bursts per site over a ~400 ms quiet window (last event wins), then triggers a state update and a targeted `project.updated`. |
 | `metrics.py` | Aggregates stats per container and per project, and reads host metrics via psutil (`PROCFS_PATH=/host/proc`) and `statvfs` on `/hostfs` and the `HUB_DISK_MOUNTS` paths. Running-container stats are collected with a bounded thread pool (default 6 workers), not sequentially. |
-| `enrich.py` | Out-of-request enrichment: `ddev describe -j`, `.ddev/config.yaml`, CMS versions (`composer.lock`, `wp-includes/version.php`), `.git/HEAD` branch and last commit. CMS/git reads are cached per project by a `(path, mtime_ns, size)` signature with a 600 s TTL; `include_describe=False` skips the subprocess and reuses cached describe fields or config. |
+| `enrich/__init__.py` | Stable public surface: `EnrichmentService`, `ConfigFields`/`DescribeFields`/`CmsInfo`, parsers, `apply_*` helpers and TTL constants are re-exported unchanged. |
+| `enrich/describe.py`, `enrich/service.py` | Out-of-request enrichment: `ddev describe -j` and `.ddev/config.yaml` parsing plus `EnrichmentService` orchestration with the describe and files TTL caches; `include_describe=False` skips the subprocess and reuses cached describe fields or config. |
+| `enrich/cms.py`, `enrich/git.py` | CMS versions (`composer.lock`, `wp-includes/version.php`), `.git/HEAD` branch and last commit from the reflog. |
+| `enrich/cache.py`, `enrich/common.py`, `enrich/exceptions.py` | `(path, mtime_ns, size)` file signatures and the 600 s files cache, shared parsing helpers and `DescribeError`/`ConfigError`. |
 | `sizes.py` | Directory sizes in **pure Python** (`os.scandir`, no `du` or shell), without following symbolic links, with at most `MAX_CONCURRENT_SIZES = 2` concurrent scans and a 30 min TTL. The first tick is delayed by `HUB_STARTUP_SIZES_DELAY` and each tick measures at most `HUB_SIZES_PER_TICK` projects. |
 | `state.py` | `AgentState`: project snapshot, event application, registry/Docker/enrichment/sizes merge, per-project lock and publication on the `EventBus`. The skeleton is published before enrichment, which runs with bounded concurrency and publishes one `project.updated` per changed project. |
 | `runtime.py` | Lifecycle orchestration: three-phase initial discovery (skeleton, static config, describe warm-up) before the readiness gate, then the registry, metrics, Docker events, enrichment and sizes loops; clean shutdown. |
 | `ddev_runner.py` | Runs `ddev start/stop/restart/logs` with `asyncio.create_subprocess_exec`, an argument list, `cwd=approot`, a 10 min timeout, SIGTERM then SIGKILL after 10 s, and an NDJSON `line`/`exit` stream. |
-| `security.py` | Name validation, `ddev-hub`/`DDEV_SITENAME` refusal, `HUB_AGENT_ALLOWED_PROJECTS` check, `X-Hub-Agent-Token` verification. |
+| `security.py` | Shared target validation: `validate_read_target` (logs) and `validate_action_target` (actions) enforce name, registry presence, `ddev-hub`/`DDEV_SITENAME` and `outside_root`; only actions then apply `HUB_AGENT_ALLOWED_PROJECTS`. Also `X-Hub-Agent-Token` verification. |
 | `events.py` | Event bus and `GET /v1/events` stream (NDJSON) with heartbeat. |
 | `system.py` | ddev/Docker versions, host OS, CPU and total RAM for `GET /v1/system`. |
 
 The server is FastAPI/uvicorn on `/run/hub/agent.sock`, without a published port.
 The route list is closed; any other route returns 404.
+
+Log reads (`GET /v1/projects/{name}/logs`) share the action refusals: an invalid or
+unknown name is a 404, and the hub itself or an `outside_root` project is a 403. The
+`HUB_AGENT_ALLOWED_PROJECTS` allowlist remains action-only and is not applied to reads.
 
 ### 5.2 Web backend (`backend/hub_web/`)
 
@@ -195,7 +250,7 @@ The route list is closed; any other route returns 404.
 | `jobs.py` | Queue persisted in the database, `HUB_JOB_CONCURRENCY` pool, one job per project, writing `data/jobs/<id>.log`, cancellation, recovery of `running` jobs to `failed/interrupted` at startup. |
 | `routes/` | `auth`, `users`, `audit`, `jobs`, `projects`, `dashboard`, `settings`, `profile`, `system` and `events`. `projects` also carries the SSE logs and metadata; `system` carries `GET /api/system/info` and the admin OpenAPI. |
 | `agent_client.py` | httpx transport over a Unix socket with token, agent error handling (`502` on the web side) and reconnection. |
-| `audit.py`, `settings_store.py`, `db.py`, `models.py`, `errors.py`, `middleware.py` | Audit and CSV export, persisted settings (excluded projects), SQLAlchemy/Alembic, error envelope `{"error":{"code","message","params"}}`, security headers and correlation. |
+| `audit.py`, `settings_store.py`, `validation.py`, `db.py`, `models.py`, `errors.py`, `middleware.py` | Audit and CSV export, persisted settings (excluded projects), the single `PROJECT_NAME_RE` shared with the agent (contract-tested), SQLAlchemy/Alembic, error envelope `{"error":{"code","message","params"}}`, security headers and correlation. |
 
 The API applies Alembic migrations at startup of the `api` daemon
 (`.ddev/scripts/hub-api-daemon.sh`) before launching uvicorn on
@@ -213,6 +268,8 @@ go through a job and then the agent.
 | `lib/i18n.ts`, `locales/en.json`, `locales/fr.json` | Translation by stable English keys, synchronized FR/EN dictionaries, dynamic patterns. |
 | `routes/` | `/login`, `/change-password`, `/`, `/projects`, `/projects/$name`, `/jobs`, `/admin/users`, `/admin/roles`, `/admin/audit`, `/admin/settings`, `/profile`, `/403`. |
 | `components/manager/` | Screens and shared components: shell, dashboard, projects, project detail (Overview, Resources, Logs, Activity), jobs, users, roles, audit, settings, profile, 403 page. |
+
+Admin screens are split into `components/manager/admin/{guard,users,roles,audit}.tsx`; `components/manager/admin.tsx` is a re-export facade.
 
 In development, Vite serves `web/` and proxies `/api` to `127.0.0.1:8088`.
 The Vite daemon is active only when `HUB_DEV=1`.
@@ -242,7 +299,18 @@ The Vite daemon is active only when `HUB_DEV=1`.
 - **Allowlist**: two distinct mechanisms. `HUB_ALLOWED_IPS` feeds the nginx
   `allow/deny` list generated by `.ddev/web-entrypoint.d/hub-allowlist.sh`
   for browser traffic; `HUB_AGENT_ALLOWED_PROJECTS` restricts agent actions.
-  Do not confuse the two.
+  Do not confuse the two. When the allowlist is empty and `HUB_PUBLIC_URL`
+  resolves to a non-loopback, non-`*.ddev.site` host, the API logs an exposure
+  warning at startup, `GET /api/system/info` exposes `exposure_warning`, and
+  the admin Settings screen (plus `ddev hub-domain`) repeats the VPN and
+  allowlist recommendation.
+- **CSP and fonts**: fonts are self-hosted from `web/public/fonts/` (served at
+  `/fonts/`, SIL OFL with `LICENSE.txt` alongside) instead of Google Fonts, so
+  the CSP references no third-party origins. `.ddev/web-entrypoint.d/hub-csp.sh`
+  writes `/etc/nginx/hub-csp.conf`, included by `nginx-site.conf`; it keeps
+  `connect-src 'self'` in production and adds the Vite HMR origins
+  (`wss://<first DDEV_HOSTNAME>:5174`, `ws://localhost:5174`) only when
+  `HUB_DEV=1`.
 - **Startup ordering**: the agent publishes a skeleton (registry + one Docker
   container listing, no stats, no describe) and only then marks itself ready, so
   the background loops start after the project list exists. A static-config pass
@@ -311,6 +379,11 @@ rationale is not lost.
   from `agent/requirements.txt`. Nothing is installed on the host and the app
   does not depend on `uv` at runtime. Python and frontend versions are pinned in
   the `requirements.txt`, `package.json`, lockfile and `.ddev/web-build/Dockerfile`.
+- Supply chain: the `ddev` binary installed in the privileged agent image is
+  checked against the release `checksums.txt` with `sha256sum -c` before
+  extraction, so a tampered download fails the build. CI audits `pip` and `npm`
+  dependencies, builds the agent image and scans it with Trivy (HIGH/CRITICAL),
+  pins GitHub Actions by commit SHA and lets Dependabot propose weekly updates.
 - **Rejected**: installing dependencies on the host (not reproducible, contrary
   to "everything goes through DDEV"), floating `latest` versions
   (non-reproducible builds, risk of silent breakage).
@@ -323,3 +396,20 @@ socket volume to maintain, a token generated and protected at each startup,
 Alembic migrations that must run before the API, and every privileged action
 requiring a closed agent route and a test update. A feature that needs Docker,
 `ddev` or a host path belongs in the agent, never in the web backend.
+
+### 6.7 Frontend dependency hygiene
+
+`knip` is a frontend devDependency run as `npm run knip` and in CI (step
+"Frontend unused code", after the frontend typecheck) so an unused file or
+dependency fails the build before merge. The scaffold's 45 shadcn primitives were
+pruned to the 4 reachable from application code (`button`, `dialog`,
+`dropdown-menu`, `switch`), removing 41 dead components plus the dead
+`use-mobile` hook. This removed the orphan `cmdk`, `vaul`,
+`embla-carousel-react`, `react-day-picker`, `react-hook-form`,
+`@hookform/resolvers`, `react-resizable-panels`, `zod`, `date-fns`, the unused
+`@radix-ui/*` packages, and the now-orphan `@radix-ui/react-label`,
+`@radix-ui/react-separator`, `@radix-ui/react-toggle` and
+`@radix-ui/react-tooltip`. `web/knip.json` turns off only unused-export/type
+noise; the unused-file and unused-dependency checks stay enabled. **Rejected**:
+keeping the full scaffold (dead code and dependency weight) and relying on
+manual review to catch new unused modules.

@@ -8,6 +8,8 @@ and CSRF exercise the production path.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,11 +23,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from hub_web.agent_client import AgentClient, AgentUnavailable
-from hub_web.auth import CSRF_COOKIE, CSRF_HEADER, hash_password
+from hub_web.auth import CSRF_COOKIE, CSRF_HEADER, hash_password, revoke_user_sessions
 from hub_web.config import Settings
 from hub_web.db import create_all, create_engine_from_settings, get_db
 from hub_web.main import create_app
 from hub_web.models import AuditEntry, Job, ProjectMeta, User
+from hub_web.routes import stream as stream_module
 from hub_web.routes.projects import project_log_frames
 from hub_web.state import LiveState
 
@@ -87,6 +90,7 @@ class FakeAgentClient:
         self.health_raises = False
         self.log_events: list[dict[str, object]] = []
         self.log_error = False
+        self.log_delay = 0.0
         self.calls: list[tuple[str, str, int]] = []
         self.closed = 0
 
@@ -99,11 +103,14 @@ class FakeAgentClient:
         self.calls.append((name, service, tail))
         events = list(self.log_events)
         raise_error = self.log_error
+        delay = self.log_delay
 
         async def generator() -> AsyncIterator[dict[str, object]]:
             try:
                 for event in events:
                     yield event
+                    if delay:
+                        await asyncio.sleep(delay)
                 if raise_error:
                     raise AgentUnavailable("agent dropped")
             finally:
@@ -786,3 +793,25 @@ def test_get_project_includes_last_activity(env: Env) -> None:
 
     assert response.status_code == 200, response.text
     assert response.json()["last_activity"] == "2026-11-01T10:00:00+00:00"
+
+
+def test_project_log_stream_closes_when_session_is_revoked(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stream_module, "SESSION_REVALIDATE_SECONDS", 0.1)
+    user_id = _seed_user(env, VIEWER, "viewer")
+    env.agent.log_events = [{"type": "line", "line": f"line {index}"} for index in range(200)]
+    env.agent.log_delay = 0.01
+    _login(env.client, VIEWER)
+
+    started = time.monotonic()
+    with env.client.stream("GET", "/api/projects/alpha/logs") as response:
+        assert response.status_code == 200
+        with env.factory() as db:
+            revoke_user_sessions(db, user_id)
+        body = "".join(response.iter_text())
+    elapsed = time.monotonic() - started
+
+    assert env.agent.closed == 1
+    assert body.count("event: log") < 200
+    assert elapsed < 1.5

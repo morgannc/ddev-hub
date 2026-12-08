@@ -40,7 +40,13 @@ def _lookup(
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None
-    return resolve_session_record(db, token, ttl_seconds=_settings(request).session_ttl_seconds)
+    settings = _settings(request)
+    return resolve_session_record(
+        db,
+        token,
+        ttl_seconds=settings.session_ttl_seconds,
+        max_age_seconds=settings.session_max_age_seconds,
+    )
 
 
 def get_current_user(request: Request, db: Annotated[Session, Depends(get_db)]) -> User:
@@ -86,11 +92,20 @@ def require_permission(permission: str) -> Callable[..., User]:
 
 
 def get_rate_limiter(request: Request) -> LoginRateLimiter:
-    """Return the single login rate limiter stored on the application."""
+    """Return the single ``ip|email`` login rate limiter stored on the app."""
     limiter: LoginRateLimiter | None = getattr(request.app.state, "login_rate_limiter", None)
     if limiter is None:
         limiter = LoginRateLimiter()
         request.app.state.login_rate_limiter = limiter
+    return limiter
+
+
+def get_ip_rate_limiter(request: Request) -> LoginRateLimiter:
+    """Return the per-IP login rate limiter stored on the application."""
+    limiter: LoginRateLimiter | None = getattr(request.app.state, "ip_rate_limiter", None)
+    if limiter is None:
+        limiter = LoginRateLimiter(max_attempts=20, window_seconds=900.0)
+        request.app.state.ip_rate_limiter = limiter
     return limiter
 
 

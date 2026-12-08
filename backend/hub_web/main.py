@@ -23,13 +23,19 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session as DbSession
 from sse_starlette.sse import EventSourceResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .agent_client import AgentClient
 from .auth import LoginRateLimiter
 from .config import Settings, get_settings
-from .db import SessionLocal, configure_session_factory, create_engine_from_settings
+from .db import (
+    SessionLocal,
+    configure_session_factory,
+    create_engine_from_settings,
+    get_db,
+)
 from .dependencies import get_current_user
 from .errors import (
     CONFLICT,
@@ -55,12 +61,27 @@ from .routes.jobs import router as jobs_router
 from .routes.profile import router as profile_router
 from .routes.projects import router as projects_router
 from .routes.settings import router as settings_router
+from .routes.stream import session_validator
 from .routes.system import router as system_router
 from .routes.users import router as users_router
 from .settings_store import load_excluded_projects
 from .state import LiveState
 
 logger = logging.getLogger(__name__)
+
+
+def warn_if_exposed(settings: Settings, log: logging.Logger = logger) -> None:
+    """Log one explicit warning when the hub is publicly exposed unfiltered."""
+    if not settings.exposure_warning:
+        return
+    log.warning(
+        "HUB_ALLOWED_IPS is empty while HUB_PUBLIC_URL (%s) is publicly reachable: "
+        "DDEV Hub is exposed with no IP filtering. Put the hub behind a VPN and set "
+        "HUB_ALLOWED_IPS to your VPN or office IP/CIDR ranges, then restart, before "
+        "real use.",
+        settings.public_url,
+    )
+
 
 _HTTP_ERRORS: dict[int, tuple[str, str]] = {
     401: (UNAUTHORIZED, "unauthorized"),
@@ -77,6 +98,7 @@ def create_app(
     agent_client: AgentClient | None = None,
     live_state: LiveState | None = None,
     login_rate_limiter: LoginRateLimiter | None = None,
+    ip_rate_limiter: LoginRateLimiter | None = None,
     job_service: JobService | None = None,
 ) -> FastAPI:
     """Build the web application from explicit dependencies.
@@ -101,6 +123,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        warn_if_exposed(application.state.settings)
         state: LiveState | None = application.state.live_state
         own_client = application.state.agent_client is None
         if own_client:
@@ -159,6 +182,11 @@ def create_app(
     application.state.job_service = job_service
     application.state.login_rate_limiter = (
         login_rate_limiter if login_rate_limiter is not None else LoginRateLimiter()
+    )
+    application.state.ip_rate_limiter = (
+        ip_rate_limiter
+        if ip_rate_limiter is not None
+        else LoginRateLimiter(max_attempts=20, window_seconds=900.0)
     )
     application.add_middleware(SecurityHeadersMiddleware)
     application.include_router(auth_router)
@@ -224,6 +252,7 @@ def create_app(
     @application.get("/api/events", response_model=None)
     async def events(
         request: Request,
+        db: Annotated[DbSession, Depends(get_db)],
         user: Annotated[User, Depends(get_current_user)],
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> EventSourceResponse:
@@ -234,7 +263,8 @@ def create_app(
         safe method, so no CSRF token is required. ``Last-Event-ID`` is
         optional; a non-integer value is treated as if it were absent. Without
         a ready ``LiveState`` (tests without lifespan) the route raises
-        ``web.not_ready`` through the normalised handler.
+        ``web.not_ready`` through the normalised handler. The open stream
+        revalidates the session periodically and closes when it is revoked.
         """
         _ = user
         live_state: LiveState | None = getattr(request.app.state, "live_state", None)
@@ -246,7 +276,12 @@ def create_app(
                 parsed_id = int(last_event_id)
             except ValueError:
                 parsed_id = None
-        return build_event_response(live_state, parsed_id)
+        settings: Settings = request.app.state.settings
+        return build_event_response(
+            live_state,
+            parsed_id,
+            is_valid=session_validator(request, db, settings),
+        )
 
     return application
 

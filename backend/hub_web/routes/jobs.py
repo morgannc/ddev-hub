@@ -18,8 +18,7 @@ so no line produced during the replay is lost.
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from typing import Annotated, Literal
 
@@ -39,6 +38,8 @@ from ..jobs import JobService, ProjectBusy, job_to_dict
 from ..middleware import get_client_ip
 from ..models import Job, User
 from ..state import LiveState
+from ..validation import is_valid_project_name
+from .stream import session_validator, with_session_revalidation
 
 router = APIRouter(prefix="/api", tags=["jobs"])
 
@@ -49,9 +50,6 @@ FINISHED_STATUSES = frozenset({"success", "failed", "cancelled"})
 BULK_MIN_PROJECTS = 1
 BULK_MAX_PROJECTS = 50
 _PING_SECONDS = 15
-
-# Mirrors ``hub_agent.security.PROJECT_NAME_RE`` without importing the agent.
-_PROJECT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
 
 
 class ActionRequest(BaseModel):
@@ -140,10 +138,6 @@ def _require_visible(state: LiveState, name: str) -> None:
         raise ApiError(404, NOT_FOUND, "project not found", {"project": name})
 
 
-def _valid_project_name(name: str) -> bool:
-    return _PROJECT_NAME_RE.fullmatch(name) is not None
-
-
 def _end_frame(job: Job) -> dict[str, str]:
     """Build the terminal SSE frame carrying the final status and exit code."""
     return {
@@ -190,9 +184,14 @@ async def job_log_frames(
             yield _end_frame(job)
 
 
-def _log_response(service: JobService, job_id: str) -> EventSourceResponse:
+def _log_response(
+    service: JobService,
+    job_id: str,
+    *,
+    is_valid: Callable[[], bool],
+) -> EventSourceResponse:
     return EventSourceResponse(
-        job_log_frames(service, job_id),
+        with_session_revalidation(job_log_frames(service, job_id), is_valid=is_valid),
         ping=_PING_SECONDS,
         headers={
             "Cache-Control": "no-cache",
@@ -217,7 +216,7 @@ def list_jobs(
 ) -> JobsResponse:
     """List jobs, newest first, optionally filtered by status and project."""
     service = _job_service(request)
-    if project is not None and project != "" and not _valid_project_name(project):
+    if project is not None and project != "" and not is_valid_project_name(project):
         raise ApiError(
             422,
             VALIDATION_ERROR,
@@ -286,7 +285,7 @@ async def create_bulk(
     errors: list[BulkError] = []
 
     for name in payload.projects:
-        if not _valid_project_name(name) or state.get_project(name) is None:
+        if not is_valid_project_name(name) or state.get_project(name) is None:
             errors.append(BulkError(project=name, code=NOT_FOUND))
             continue
         try:
@@ -309,12 +308,21 @@ async def create_bulk(
 
 
 @router.get("/jobs/{job_id}/logs", response_model=None)
-def get_job_logs(job_id: str, _reader: JobReader, request: Request) -> EventSourceResponse:
+def get_job_logs(
+    job_id: str,
+    _reader: JobReader,
+    db: Db,
+    request: Request,
+) -> EventSourceResponse:
     """Stream one job's persisted log then its live output as SSE."""
     service = _job_service(request)
     if service.get_job(job_id) is None:
         raise ApiError(404, NOT_FOUND, "job not found", {"job_id": job_id})
-    return _log_response(service, job_id)
+    return _log_response(
+        service,
+        job_id,
+        is_valid=session_validator(request, db, _settings(request)),
+    )
 
 
 @router.get("/jobs/{job_id}/logs.txt", response_model=None)

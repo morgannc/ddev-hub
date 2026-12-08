@@ -201,6 +201,45 @@ is installed on the host. Run `make help` for the full list.
   attempts are rate limited.
 - There is no fake mode and no simulated data in the application. Test doubles
   exist only inside test directories.
+- CI scans tracked files for real infrastructure identifiers supplied out of
+  band through the `FORBIDDEN_PATTERNS` repository variable; the check is
+  skipped when that variable is empty.
+
+### Managed projects are trusted
+
+`ddev start` runs the project's own DDEV configuration: `.ddev/config.yaml`
+hooks (including `exec-host` and `post-start` commands),
+`docker-compose.*.yaml` overrides and `web-build/Dockerfile`. The agent runs
+`ddev` with its own privileges — the host UID/GID for host commands and the
+Docker socket for compose and build — and Docker socket access is equivalent to
+host root. Anyone who can write to a managed project's `.ddev/` directory can
+therefore run code whenever any hub user starts that project, including a
+Viewer.
+
+Manage only projects you trust, and restrict start/stop/restart to a known set
+with `HUB_AGENT_ALLOWED_PROJECTS` (comma-separated, empty allows all; reads stay
+available). The full threat model is in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#13-managed-project-trust-model).
+
+## Exposure
+
+DDEV Hub is designed to sit behind a VPN or private network. The nginx
+allowlist generated from `HUB_ALLOWED_IPS` is the only network-level barrier
+between the Internet and the login form: when it is empty, every client that
+reaches the public URL can attempt to sign in.
+
+Before exposing the hub on a public FQDN (`ddev hub-domain hub.example.com`),
+put it behind a VPN and set `HUB_ALLOWED_IPS` to the VPN or office IP/CIDR
+ranges in `.ddev/.env`, then restart:
+
+```bash
+HUB_ALLOWED_IPS=10.8.0.0/24,203.0.113.10
+```
+
+When `HUB_ALLOWED_IPS` is empty and `HUB_PUBLIC_URL` is not `localhost` or a
+`*.ddev.site` domain, the API logs a startup warning and the admin Settings
+screen shows an exposure warning. `ddev hub-domain <fqdn>` prints the same
+reminder after adding a public domain with no allowlist.
 
 ## Development and tests
 

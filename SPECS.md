@@ -115,8 +115,8 @@ POST /v1/rescan
 
 - Closed list: any unlisted route returns 404. No arbitrary command execution, no exposed file access.
 - Project name validated by the regex `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$` **and** present in the current registry, otherwise 404.
-- The `ddev-hub` project (or `DDEV_SITENAME`) is always refused for actions (403).
-- `HUB_AGENT_ALLOWED_PROJECTS` (comma-separated list, empty = all): when set, start/stop/restart actions are accepted only for these projects (403 otherwise). Reads remain possible on all projects.
+- The `ddev-hub` project (or `DDEV_SITENAME`) is always refused for actions and log reads (403).
+- `HUB_AGENT_ALLOWED_PROJECTS` (comma-separated list, empty = all): when set, start/stop/restart actions are accepted only for these projects (403 otherwise). Reads remain possible on all projects: the allowlist is not applied to reads, and log reads still refuse the `self` and `outside_root` targets.
 - Commands executed with `asyncio.create_subprocess_exec` and an argument list, never through a shell, with `cwd=approot`.
 - Only one start/stop/restart order at a time per project (409 if busy). 10 min timeout.
 - If the client closes the connection during an action, the agent sends SIGTERM then SIGKILL after 10 s.
@@ -157,8 +157,8 @@ POST /v1/rescan
 
 - `.ddev/nginx_full/nginx-site.conf` (without the `#ddev-generated` line): serves `web/dist` with an SPA fallback to `index.html`, proxies `/api` to `127.0.0.1:8088`. For SSE routes: `proxy_buffering off`, `proxy_read_timeout 1h`.
 - Real client IP: `real_ip_header X-Forwarded-For`, `real_ip_recursive on`, `set_real_ip_from` on private Docker ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). nginx forwards `X-Real-IP` to the API.
-- `HUB_ALLOWED_IPS` (comma-separated IPs or CIDRs): the `.ddev/web-entrypoint.d/hub-allowlist.sh` script generates `/etc/nginx/hub-allowlist.conf` at startup (`allow ...;` then `deny all;`). Empty variable = no filtering, and the API exposes `security.ip_filter_enabled=false` so that a warning banner is shown to admins.
-- Headers: HSTS (if HTTPS), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, strict CSP compatible with the Vite build.
+- `HUB_ALLOWED_IPS` (comma-separated IPs or CIDRs): the `.ddev/web-entrypoint.d/hub-allowlist.sh` script generates `/etc/nginx/hub-allowlist.conf` at startup (`allow ...;` then `deny all;`). Empty variable = no filtering, and the API exposes `security.ip_filter_enabled=false` so that a warning banner is shown to admins. When the allowlist is empty and `HUB_PUBLIC_URL` is neither loopback nor a `*.ddev.site` domain, the API logs an explicit exposure warning at startup and `GET /api/system/info` returns `exposure_warning=true`; `ddev hub-domain` also reminds the operator. A VPN plus a non-empty `HUB_ALLOWED_IPS` is the recommended deployment.
+- Headers: HSTS (if HTTPS), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, and a strict CSP with no third-party origins. Geist and Geist Mono are self-hosted from `/fonts/` (SIL OFL, license file alongside), so `fonts.googleapis.com`/`fonts.gstatic.com` are not needed. `.ddev/web-entrypoint.d/hub-csp.sh` generates `/etc/nginx/hub-csp.conf` at startup: `connect-src 'self'` in production, with the Vite HMR websocket origins added only when `HUB_DEV=1`.
 
 ### 6.3 Environment variables (`.ddev/.env`, template `.ddev/.env.example`)
 
@@ -173,7 +173,9 @@ POST /v1/rescan
 | `HUB_STARTUP_SIZES_DELAY` | `60` | Delay in seconds before the first directory-size tick |
 | `HUB_SIZES_PER_TICK` | `8` | Maximum projects measured per 60 s sizes tick |
 | `HUB_SESSION_TTL` | `12h` | Sliding session duration |
+| `HUB_SESSION_MAX_AGE` | `7d` | Absolute session lifetime from `created_at` (not sliding) |
 | `HUB_DEFAULT_LANGUAGE` | `en` | Default language (`en` or `fr`) |
+| `HUB_COOKIE_SECURE` | unset | Forces the auth cookie `Secure` flag (`1/0`, `true/false`); unset infers it from `HUB_PUBLIC_URL` (`https://`) then `X-Forwarded-Proto` |
 | `HUB_DEV` | `0` | Enables the Vite daemon |
 
 Users and functional settings live in the database, never in `.env`.
@@ -206,9 +208,9 @@ Python 3.12, FastAPI, uvicorn, SQLAlchemy 2, Alembic, SQLite (`data/hub.db`), py
 - User creation from the UI (admin): a temporary password is generated and shown only once, `must_change_password=true`. Same principle for reset. No email is sent.
 - At login, if `must_change_password` is true, the user is redirected to the password change screen before any other screen.
 - Passwords: minimum 12 characters, argon2id (argon2-cffi default parameters at minimum).
-- Sessions: random 32-byte token stored hashed (SHA-256), `hub_session` cookie HttpOnly, SameSite=Strict, Secure over HTTPS, sliding `HUB_SESSION_TTL` duration.
+- Sessions: random 32-byte token stored hashed (SHA-256), `hub_session` cookie HttpOnly, SameSite=Strict, Secure over HTTPS, sliding `HUB_SESSION_TTL` duration capped by an absolute `HUB_SESSION_MAX_AGE` measured from `created_at`. The stored sliding expiry never exceeds `created_at + HUB_SESSION_MAX_AGE`, and an older session is rejected even if its expiry is still in the future. `last_seen_at` / `expires_at` are written at most once every 60 s per active session, so authenticated reads no longer commit on every request. Every open SSE stream revalidates the session every 30 s without extending it and closes on revocation or deactivation.
 - CSRF: double submit (`hub_csrf` cookie + `X-CSRF-Token` header) on any request other than GET.
-- Attempt limiting: 5 per 15 min per IP + email pair (IP taken from `X-Real-IP`).
+- Attempt limiting: 5 per 15 min per IP + email pair, plus a second limit of 20 per 15 min per IP alone (IP taken from `X-Real-IP`). Attempts are counted atomically before the password is verified, so parallel requests cannot bypass either limit. Login always runs one argon2 verification (dummy hash for unknown/inactive accounts) so timing does not enumerate accounts.
 - Fixed, global roles:
 
 | Permission | Admin | Viewer |
@@ -224,7 +226,7 @@ Python 3.12, FastAPI, uvicorn, SQLAlchemy 2, Alembic, SQLite (`data/hub.db`), py
 | audit.view | yes | no |
 
 - The Roles screen displays this matrix read-only.
-- Audit log: logins (successful and failed), job creation and cancellation, user management, settings, project metadata. Fields: `at, user_id, ip, action, target, result, details(json)`. CSV export.
+- Audit log: logins (successful and failed), job creation and cancellation, user management, settings, project metadata. Fields: `at, user_id, ip, action, target, result, details(json)`. CSV export; text cells starting with `=`, `+`, `-`, `@`, a tab or a carriage return are prefixed with an apostrophe to prevent formula injection.
 
 ### 7.5 HTTP API (JSON, `/api` prefix)
 
@@ -311,7 +313,7 @@ ddev hub-domain hub.example.com && ddev restart   # server only
 - Commands: `hub-adduser`, `hub-passwd`, `hub-users`, `hub-status` (web state, agent state, version, IP filtering), `hub-build` (frontend build), `hub-test`, `hub-e2e`, `hub-domain`, `hub-e2e-setup`, `hub-e2e-teardown`.
 - README in English: overview, prerequisites (DDEV 1.24+), installation, domain exposure, IP filtering and VPN recommendation, security model (web without Docker, agent with a closed list), known limitations, development. MIT license. `CONTRIBUTING.md`.
 - `docs/`: ARCHITECTURE (including decisions and alternatives, §6), API, AGENT_API, TESTING.
-- GitHub Actions CI: ruff, mypy, pytest (unit tests, without Docker), frontend lint/typecheck/vitest/build. No E2E in CI.
+- GitHub Actions CI: ruff, mypy, pytest (unit tests, without Docker), frontend lint/typecheck/vitest/build. No E2E in CI. The `ddev` binary in the agent image is verified with `sha256sum -c` against the release `checksums.txt`; CI runs `pip-audit` on both `requirements.txt`, `npm audit --omit=dev --audit-level=high`, builds `agent/Dockerfile` and scans it with Trivy (HIGH/CRITICAL). Actions are pinned by commit SHA and Dependabot covers pip, npm, github-actions and docker.
 
 ## 11. Known limitations (to be documented)
 
@@ -319,6 +321,7 @@ ddev hub-domain hub.example.com && ddev restart   # server only
 - On macOS and WSL2, "host" stats are those of the Docker VM.
 - Only projects located under `HUB_PROJECTS_ROOT` can be started from the hub. The others are shown with the `outside_root` warning and without action buttons.
 - The agent remains a privileged component: its security relies on the closed command list, name validation and the absence of network exposure.
+- Project-owned `.ddev` configuration (`exec-host` hooks, `docker-compose.*.yaml` overrides, `web-build/Dockerfile`) is executed by `ddev start` with the agent's privileges (host UID/GID and Docker socket). Only trusted projects must be managed; restrict the set with `HUB_AGENT_ALLOWED_PROJECTS`.
 
 ## 12. Non-functional requirements
 

@@ -47,6 +47,7 @@ from ..projects import (
     serialize_job,
 )
 from ..state import LiveState
+from .stream import session_validator, with_session_revalidation
 
 router = APIRouter(prefix="/api", tags=["projects"])
 
@@ -402,6 +403,7 @@ async def project_log_frames(
 async def get_project_logs(
     name: str,
     _reader: LogReader,
+    db: Db,
     request: Request,
     service: Annotated[str, Query(pattern=_SERVICE_RE.pattern)] = "web",
     tail: Annotated[int, Query(ge=1, le=1000)] = 200,
@@ -421,7 +423,10 @@ async def get_project_logs(
             retryable=True,
         )
     return EventSourceResponse(
-        project_log_frames(client, name, service, tail),
+        with_session_revalidation(
+            project_log_frames(client, name, service, tail),
+            is_valid=session_validator(request, db, _settings(request)),
+        ),
         ping=_PING_SECONDS,
         headers={
             "Cache-Control": "no-cache",

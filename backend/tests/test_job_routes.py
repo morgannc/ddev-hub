@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,13 +27,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from hub_web.auth import CSRF_COOKIE, CSRF_HEADER, hash_password
+from hub_web.auth import CSRF_COOKIE, CSRF_HEADER, hash_password, revoke_user_sessions
 from hub_web.config import Settings
 from hub_web.db import create_all, create_engine_from_settings, get_db
 from hub_web.errors import CONFLICT, NOT_FOUND, ApiError
 from hub_web.jobs import JobService, ProjectBusy
 from hub_web.main import create_app
 from hub_web.models import AuditEntry, Job, User
+from hub_web.routes import stream as stream_module
 from hub_web.routes.jobs import job_log_frames
 from hub_web.state import LiveState
 
@@ -66,6 +68,13 @@ class FakeSubscription:
         return self
 
     async def __anext__(self) -> str:
+        if self._service.paced_lines is not None:
+            remaining = self._service.paced_lines
+            if remaining <= 0:
+                raise StopAsyncIteration
+            self._service.paced_lines = remaining - 1
+            await asyncio.sleep(self._service.paced_delay)
+            return f"paced line {remaining}"
         item = await self._queue.get()
         if item is None:
             raise StopAsyncIteration
@@ -88,6 +97,8 @@ class FakeJobService:
         self.calls: list[tuple[str, str]] = []
         self.subscriptions: list[FakeSubscription] = []
         self.closed_subscriptions = 0
+        self.paced_lines: int | None = None
+        self.paced_delay = 0.01
 
     def seed_job(
         self,
@@ -696,3 +707,26 @@ def test_job_routes_answer_503_without_a_service(env: Env) -> None:
         response.json()["error"]["code"] == "web.not_ready"
         for response in (listing, detail, action)
     )
+
+
+def test_job_log_stream_closes_when_session_is_revoked(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stream_module, "SESSION_REVALIDATE_SECONDS", 0.1)
+    user_id = _seed_user(env)
+    job = env.service.seed_job("alpha", status="running")
+    env.service.paced_lines = 200
+    env.service.paced_delay = 0.01
+    _login(env.client)
+
+    started = time.monotonic()
+    with env.client.stream("GET", f"/api/jobs/{job.id}/logs") as response:
+        assert response.status_code == 200
+        with env.factory() as db:
+            revoke_user_sessions(db, user_id)
+        body = "".join(response.iter_text())
+    elapsed = time.monotonic() - started
+
+    assert env.service.closed_subscriptions == 1
+    assert body.count("event: log") < 200
+    assert elapsed < 1.5

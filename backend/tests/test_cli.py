@@ -63,7 +63,12 @@ def _create(session: Session, email: str = "admin@example.com", **overrides: obj
 
 def _login_session(session: Session, user: User, token: str) -> LoginSession:
     return create_session(
-        session, user, ip="127.0.0.1", user_agent="pytest", ttl_seconds=3600
+        session,
+        user,
+        ip="127.0.0.1",
+        user_agent="pytest",
+        ttl_seconds=3600,
+        max_age_seconds=7 * 24 * 3600,
     ).session
 
 

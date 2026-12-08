@@ -85,6 +85,13 @@ fi
 
 if [ "${action}" = "add" ]; then
     printf 'Public URL: https://%s\n' "${fqdn}"
+    allowed="$(cd "${project_root}" && ddev exec printenv HUB_ALLOWED_IPS 2>/dev/null || true)"
+    if [[ -z "${allowed//[[:space:]]/}" ]]; then
+        printf '\nWARNING: HUB_ALLOWED_IPS is empty.\n'
+        printf 'The hub is now reachable from https://%s with no IP filtering.\n' "${fqdn}"
+        printf 'Configure HUB_ALLOWED_IPS in .ddev/.env with your VPN or office IP/CIDR ranges\n'
+        printf 'and restart before real use.\n'
+    fi
 else
     printf 'Public domain removed: %s\n' "${fqdn}"
 fi

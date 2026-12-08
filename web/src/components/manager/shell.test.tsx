@@ -105,6 +105,7 @@ function installFetch(me: MeResponse, options: { ipFilterEnabled?: boolean } = {
         load_average: [0.2, 0.3, 0.4],
         ip_filter_enabled: options.ipFilterEnabled ?? true,
         public_url: "https://ddev-hub.ddev.site",
+        exposure_warning: false,
       });
     }
     if (url.endsWith("/api/projects")) return jsonResponse({ projects: [] });

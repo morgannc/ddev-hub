@@ -8,14 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  forbidden-patterns:
+    runs-on: ubuntu-latest
+    env:
+      FORBIDDEN_PATTERNS: ${{ vars.FORBIDDEN_PATTERNS }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check forbidden infrastructure patterns
+        run: bash .github/scripts/check-forbidden-patterns.sh
+
   test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -24,6 +35,15 @@ jobs:
           pip install
           -r agent/requirements-dev.txt
           -r backend/requirements-dev.txt
+
+      - name: Install pip-audit
+        run: pip install pip-audit
+
+      - name: Audit agent Python dependencies
+        run: pip-audit -r agent/requirements.txt
+
+      - name: Audit backend Python dependencies
+        run: pip-audit -r backend/requirements.txt
 
       - name: Ruff check
         run: ruff check agent backend
@@ -48,7 +68,7 @@ jobs:
         run: pytest
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -58,6 +78,10 @@ jobs:
         working-directory: web
         run: npm ci
 
+      - name: Audit frontend production dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Frontend lint
         working-directory: web
         run: npm run lint
@@ -66,6 +90,10 @@ jobs:
         working-directory: web
         run: npm run typecheck
 
+      - name: Frontend unused code
+        working-directory: web
+        run: npm run knip
+
       - name: Frontend tests
         working-directory: web
         run: npm run test -- --run
@@ -73,3 +101,20 @@ jobs:
       - name: Frontend build
         working-directory: web
         run: npm run build
+
+  container-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build agent image
+        run: docker build -t ddev-hub-agent:ci agent/
+
+      - name: Scan agent image with Trivy
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ddev-hub-agent:ci
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true

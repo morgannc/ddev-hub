@@ -23,6 +23,7 @@ SHELL ["/bin/bash", "-c"]
 # diagnostics. The DDEV CLI needs the Docker CLI and its compose/buildx
 # plugins to drive projects.
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -45,12 +46,24 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # DDEV CLI linux binary for the image architecture.
+#
+# The tarball checksum is verified against the release `checksums.txt` before
+# installation: a tampered or truncated download aborts the build, which
+# protects this privileged image (the only one with the Docker socket).
 RUN ARCH="$(dpkg --print-architecture)" \
-    && curl -fsSL "https://github.com/ddev/ddev/releases/download/${DDEV_VERSION}/ddev_linux-${ARCH}.${DDEV_VERSION}.tar.gz" -o /tmp/ddev.tar.gz \
-    && tar -xzf /tmp/ddev.tar.gz -C /tmp \
-    && mv /tmp/ddev /usr/local/bin/ddev \
-    && chmod +x /usr/local/bin/ddev \
-    && rm -f /tmp/ddev.tar.gz
+    && ASSET="ddev_linux-${ARCH}.${DDEV_VERSION}.tar.gz" \
+    && curl -fsSL "https://github.com/ddev/ddev/releases/download/${DDEV_VERSION}/checksums.txt" \
+        -o /tmp/checksums.txt \
+    && curl -fsSL "https://github.com/ddev/ddev/releases/download/${DDEV_VERSION}/${ASSET}" \
+        -o "/tmp/${ASSET}" \
+    && grep " ${ASSET}\$" /tmp/checksums.txt > /tmp/ddev-checksum.txt \
+    && cd /tmp \
+    && sha256sum -c /tmp/ddev-checksum.txt \
+    && tar -xzf "/tmp/${ASSET}" -C /tmp \
+    && install -m 0755 /tmp/ddev /usr/local/bin/ddev \
+    && rm -rf "/tmp/${ASSET}" /tmp/checksums.txt /tmp/ddev-checksum.txt /tmp/ddev \
+        /tmp/mkcert /tmp/ddev-hostname /tmp/ddev_bash_completion.sh \
+        /tmp/ddev_fish_completion.sh /tmp/ddev_zsh_completion.sh
 
 # Agent virtualenv, installed from the pinned requirements file that is kept
 # in the image at /app/requirements.txt for traceability.

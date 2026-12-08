@@ -31,6 +31,19 @@ In development `HUB_AGENT_ALLOWED_PROJECTS=hub-e2e` is mandatory. The E2E
 runner refuses to start if this exact line is missing or different. Never
 change it for debugging; use manual tests on a separate installation.
 
+## Infrastructure hygiene
+
+The `forbidden-patterns` CI job scans tracked files for infrastructure
+identifiers that must not be public. It reads newline-separated fixed strings
+from the `FORBIDDEN_PATTERNS` repository variable, set under Settings → Secrets
+and variables → Actions → Variables. Blank lines and lines starting with `#`
+are ignored, and the job is skipped when the variable is empty or unset.
+
+Real patterns stay in that variable only: never write them in a tracked file, a
+commit message, or a pull request. For local-only files such as an audit note,
+add the filename to `.git/info/exclude` (not `.gitignore`) so it stays
+untracked.
+
 ## Allowed and forbidden commands
 
 Allowed:
@@ -59,6 +72,8 @@ Forbidden:
   Keep coverage at or above 70% for `agent/` and `backend/`.
 - Frontend: ESLint, TypeScript typecheck, and vitest. Run the same checks as
   `ddev hub-test`.
+- CI pins GitHub Actions by commit SHA and audits dependencies (`pip-audit`,
+  `npm audit`) plus the agent image (Trivy); Dependabot proposes weekly updates.
 - Add or change keys in both `web/src/locales/en.json` and
   `web/src/locales/fr.json` in the same change. A test fails when a key is
   missing in either file.
@@ -82,6 +97,10 @@ Forbidden:
   the closed agent API.
 - Do not add a dependency without a documented rationale; prefer the libraries
   already pinned in the project (see `docs/ARCHITECTURE.md` §6).
+- No third-party runtime requests: fonts are self-hosted from
+  `web/public/fonts/` (SIL OFL, license file alongside) and the nginx CSP has no
+  external origins. Dev websocket origins are generated only when `HUB_DEV=1`;
+  do not add third-party CDNs.
 - Use test doubles only inside test directories. The application has no fake
   mode and must never ship simulated data.
 - The agent command list is closed. Any new route or action requires a SPECS

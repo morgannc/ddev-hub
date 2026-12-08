@@ -168,6 +168,7 @@ export type ApiSystemInfo = {
   load_average: number[] | null;
   ip_filter_enabled: boolean;
   public_url: string;
+  exposure_warning: boolean;
 };
 
 export type ProjectsResponse = { projects: ApiProject[] };
