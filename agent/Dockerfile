@@ -6,7 +6,7 @@
 # before running uvicorn. No port is exposed: the agent is reachable only
 # through the Unix socket in the hub-socket volume.
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 # ddev CLI version installed in the image (must match the host).
 ARG DDEV_VERSION=v1.25.6
