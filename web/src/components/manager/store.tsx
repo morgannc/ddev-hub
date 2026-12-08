@@ -117,13 +117,13 @@ export function ManagerProvider({ children }: { children: ReactNode }) {
     queryKey: ["projects"],
     queryFn: () => apiFetch<ProjectsResponse>("/api/projects"),
     enabled: connected,
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   });
   const jobsQuery = useQuery({
     queryKey: ["jobs"],
     queryFn: () => apiFetch<JobsResponse>("/api/jobs"),
     enabled: connected,
-    refetchInterval: 15_000,
+    refetchInterval: 60_000,
   });
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
@@ -135,7 +135,7 @@ export function ManagerProvider({ children }: { children: ReactNode }) {
     queryKey: ["metrics", "host"],
     queryFn: () => apiFetch<HostMetricsResponse>("/api/metrics/host?range=15m"),
     enabled: connected,
-    refetchInterval: 15_000,
+    refetchInterval: 60_000,
   });
 
   const liveConnected = useLiveEvents(queryClient, Boolean(user), (key, params) => {

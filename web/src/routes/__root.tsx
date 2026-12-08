@@ -12,6 +12,7 @@ import { ManagerProvider } from "@/components/manager/store";
 import { ManagerShell } from "@/components/manager/shell";
 import { AuthGate } from "@/components/auth-gate";
 import { t } from "@/lib/i18n";
+import { useVisibilityRefresh } from "@/lib/use-visibility-refresh";
 import { Toaster } from "sonner";
 import { Button } from "@/components/ui/button";
 
@@ -98,6 +99,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  useVisibilityRefresh(queryClient);
 
   return (
     <QueryClientProvider client={queryClient}>

@@ -68,7 +68,7 @@ export function ProjectDetail({
         `/api/projects/${encodeURIComponent(name)}/metrics?range=15m`,
       ),
     enabled: Boolean(project),
-    refetchInterval: 15_000,
+    refetchInterval: 60_000,
   });
   const activityQuery = useQuery({
     queryKey: ["project", name, "activity"],

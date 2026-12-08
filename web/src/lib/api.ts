@@ -49,14 +49,31 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly params: Record<string, unknown>;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string, params: Record<string, unknown> = {}) {
+  constructor(
+    status: number,
+    code: string,
+    params: Record<string, unknown> = {},
+    retryAfterSeconds: number | null = null,
+  ) {
     super(code);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.params = params;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+export function parseRetryAfter(value: string | null): number | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  const date = Date.parse(trimmed);
+  if (Number.isNaN(date)) return null;
+  return Math.max(0, Math.ceil((date - Date.now()) / 1000));
 }
 
 export function readCookie(name: string): string {
@@ -136,7 +153,12 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
 
   if (!response.ok) {
     const { code, params } = await readError(response);
-    throw new ApiError(response.status, code, params);
+    throw new ApiError(
+      response.status,
+      code,
+      params,
+      parseRetryAfter(response.headers.get("retry-after")),
+    );
   }
 
   try {
@@ -156,7 +178,12 @@ export async function downloadFile(path: string, filename: string): Promise<void
 
   if (!response.ok) {
     const { code, params } = await readError(response);
-    throw new ApiError(response.status, code, params);
+    throw new ApiError(
+      response.status,
+      code,
+      params,
+      parseRetryAfter(response.headers.get("retry-after")),
+    );
   }
 
   const blob = await response.blob();

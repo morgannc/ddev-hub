@@ -1,10 +1,10 @@
-import { QueryClient } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
 import { routeTree } from "./routeTree.gen";
+import { createQueryClient } from "./lib/query-client";
 
 export const getRouter = () => {
   // A single client owns the cache for this SPA instance.
-  const queryClient = new QueryClient();
+  const queryClient = createQueryClient();
 
   const router = createRouter({
     routeTree,
