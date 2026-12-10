@@ -1,0 +1,19 @@
+# Trivy suppressions for the agent image.
+#
+# Both findings are in Docker CLI plugins installed from Docker's Debian
+# repository. Docker has not published a rebuilt package yet: the plugins
+# currently installed (buildx 0.39.1, compose 5.8.1) are the newest available
+# `apt` candidates, and their embedded Go modules still pin the vulnerable
+# versions. The agent drives DDEV locally through these plugins with project
+# data from the host; it does not use them to parse untrusted archives or HTML
+# from clients. Drop each entry as soon as Docker publishes a rebuilt plugin;
+# re-check `apt-cache policy docker-buildx-plugin docker-compose-plugin` by
+# 2027-01-31.
+#
+# CVE-2026-17106: moby/go-archive arbitrary file write via link following in
+# tar extraction (docker-buildx-plugin, fixed in go-archive >= 0.3.0).
+CVE-2026-17106
+#
+# CVE-2026-78661: golang.org/x/net/html denial of service via crafted HTML
+# input (docker-compose-plugin, fixed in x/net >= 0.62.0).
+CVE-2026-78661

@@ -97,6 +97,8 @@ def env(tmp_path: Path) -> Iterator[Env]:
         database_url=f"sqlite:///{tmp_path / 'hub.db'}",
         session_ttl_seconds=3600,
         allowed_ips="127.0.0.1",
+        public_url="http://hub.test",
+        cookie_secure=None,
     )
     engine = create_engine_from_settings(settings)
     create_all(engine)

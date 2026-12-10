@@ -187,7 +187,12 @@ class Env:
 
 @pytest.fixture()
 def env(tmp_path: Path) -> Iterator[Env]:
-    settings = Settings(database_url=f"sqlite:///{tmp_path / 'hub.db'}", session_ttl_seconds=3600)
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'hub.db'}",
+        session_ttl_seconds=3600,
+        public_url="http://hub.test",
+        cookie_secure=None,
+    )
     engine = create_engine_from_settings(settings)
     create_all(engine)
     factory: sessionmaker[Session] = sessionmaker(bind=engine, expire_on_commit=False)
