@@ -4,7 +4,7 @@
 pytest==8.4.2
 pytest-asyncio==1.2.0
 pytest-cov==7.0.0
-ruff==0.14.5
+ruff==0.17.8
 mypy==1.18.2
 # Architecture tests inspect .ddev/docker-compose.hub.yaml with PyYAML.
 PyYAML==6.0.4
