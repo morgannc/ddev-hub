@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DDEV Hub: web control plane for DDEV projects</title>
+<meta name="description" content="Open source web console to discover, control and monitor every DDEV project on a machine. FastAPI, React, SQLite, isolated agent.">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#050b14;--panel:#0d1a2bcc;--line:#1d324b;--ink:#eaf3fb;--mute:#93a8c0;--blue:#02a8e2;--green:#3ddc97;--mono:'JetBrains Mono',monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:80px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Inter,system-ui,sans-serif;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:-2;background:linear-gradient(#1d324b55 1px,transparent 1px),linear-gradient(90deg,#1d324b55 1px,transparent 1px);background-size:56px 56px;mask-image:radial-gradient(ellipse at top,#000 20%,transparent 75%)}
+body::after{content:"";position:fixed;z-index:-1;width:900px;height:600px;top:-280px;left:calc(50% - 450px);background:radial-gradient(closest-side,#02a8e255,transparent);animation:aura 12s ease-in-out infinite alternate;pointer-events:none}
+@keyframes aura{from{transform:translateX(-18%)}to{transform:translateX(18%) scale(1.2)}}
+a{color:var(--blue)}
+nav{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;justify-content:center;gap:8px 22px;padding:14px 20px;background:#050b14aa;backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+nav b{margin-right:auto;font-family:var(--mono)}nav a{text-decoration:none;color:var(--mute);transition:color .2s}nav a:hover{color:var(--ink)}
+main,footer{max-width:1120px;margin:auto;padding:0 20px}
+h1,h2,h3{font-family:'Space Grotesk',system-ui,sans-serif;letter-spacing:-.025em;line-height:1.12}
+h1{font-size:clamp(2.6rem,7vw,5.2rem);max-width:14ch;margin:88px auto 20px;text-align:center;background:linear-gradient(100deg,#fff 30%,var(--blue),#fff 70%);background-size:250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 8s linear infinite}
+@keyframes shine{to{background-position:-250% 0}}
+h1+p{margin-inline:auto;text-align:center;font-size:1.15rem}
+h2{font-size:2rem;margin:96px 0 20px}h3{margin:0 0 6px}
+p{color:var(--mute);max-width:68ch}
+.cta{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:28px}
+.btn{padding:12px 24px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);text-decoration:none;font-weight:600;transition:transform .2s,box-shadow .2s}
+.btn.main{background:var(--blue);border-color:var(--blue);color:#04131c}
+.btn:hover{transform:translateY(-3px);box-shadow:0 10px 30px -8px var(--blue)}
+.stats,.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.grid{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}.stats{margin-top:56px}
+.box,pre,.scroll{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px}
+.box{transition:transform .25s,border-color .25s}
+.box:hover{transform:translateY(-4px);border-color:var(--blue);background-image:radial-gradient(280px at var(--x) var(--y),#02a8e22e,transparent)}
+.box p{margin:0}.stats .box{color:var(--mute)}
+.stats strong{display:block;font:700 2rem var(--mono);color:var(--ink)}
+.shot{display:block;width:100%;height:auto;border:1px solid var(--blue);border-radius:12px;box-shadow:0 30px 120px -30px var(--blue);transform:perspective(1400px) rotateX(var(--rx,7deg)) rotateY(var(--ry,0deg));transition:transform .2s ease-out}
+pre{overflow-x:auto;font:13.5px/1.8 var(--mono)}pre i{color:var(--green);font-style:normal}
+code{font:.88em var(--mono);color:var(--green)}
+.copy{position:absolute;right:12px;top:12px;font:600 12px var(--mono);background:#050b14;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+.scroll{overflow-x:auto;padding:6px 10px}table{width:100%;border-collapse:collapse;min-width:520px}
+td,th{text-align:left;padding:12px;border-bottom:1px solid var(--line);vertical-align:top}tbody tr{transition:background .2s}tbody tr:hover{background:#02a8e214}
+footer{border-top:1px solid var(--line);margin-top:96px;padding-top:28px;padding-bottom:40px;display:flex;flex-wrap:wrap;gap:16px;justify-content:space-between;align-items:center}
+footer img{height:32px;background:#fff;padding:4px 8px;border-radius:6px}
+.js .r{opacity:0;transform:translateY(24px);transition:opacity .6s,transform .6s}.js .r.on{opacity:1;transform:none}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.shot{transform:none}}
+.arch{display:flex;flex-direction:column;align-items:center;margin:28px 0}
+.node{width:min(620px,100%);text-align:center;padding:20px;border:1px solid var(--blue);border-radius:14px;background:var(--panel);box-shadow:0 0 40px -18px var(--blue)}
+.node.sm{width:240px;padding:12px;font-family:var(--mono)}
+.node.agent{border-color:var(--green);box-shadow:0 0 40px -14px var(--green)}
+.node.host{border-style:dashed;border-color:var(--line);box-shadow:none}
+.node h3{font-family:var(--mono)}.node p{margin:0 auto}
+.node ul{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;list-style:none;margin:12px 0 0;padding:0}
+.node.host ul{margin:0}
+.node li{font:13px var(--mono);padding:5px 12px;border:1px solid var(--line);border-radius:99px;background:#050b14}
+.link{position:relative;height:56px;width:2px;background:repeating-linear-gradient(var(--blue) 0 6px,transparent 6px 12px);animation:flow .8s linear infinite}
+.link span{position:absolute;left:14px;top:16px;width:max-content;max-width:40vw;font:12px/1.3 var(--mono);color:var(--mute)}
+@keyframes flow{to{background-position:0 12px}}
+</style>
+</head>
+<body>
+<nav><b>ddev-hub</b><a href="#features">Features</a><a href="#architecture">Architecture</a><a href="#security">Security</a><a href="#install">Install</a><a href="https://github.com/morgannc/ddev-hub">GitHub</a></nav>
+<main id="overview">
+<h1>A web control plane for your DDEV projects</h1>
+<p>Discover, control and monitor every DDEV project on a machine. Self-hosted, MIT licensed, and shipped as a DDEV project itself. Built with FastAPI, React and SQLite.</p>
+<div class="cta"><a class="btn main" href="#install">Install DDEV Hub</a><a class="btn" href="https://github.com/morgannc/ddev-hub">View source</a></div>
+<div class="stats"><div class="box">Containers<strong>2</strong>web and hub-agent</div><div class="box">User roles<strong>2</strong>Admin and Viewer</div><div class="box">DDEV<strong>1.24+</strong>required</div><div class="box">Languages<strong>EN/FR</strong>user interface</div></div>
+<h2>Dashboard</h2>
+<img class="shot" src="assets/ddev-hub.png" alt="DDEV Hub dashboard with active projects, CPU, memory, disk and container metrics (French UI)">
+
+<h2 id="features">Features</h2>
+<div class="grid">
+<div class="box"><h3>Auto-discovery</h3><p>Live state per project: started, stopped, degraded or missing, with container health.</p></div>
+<div class="box"><h3>Job queue</h3><p>Start, stop and restart, single or bulk, with cancellation safety and follow-along logs.</p></div>
+<div class="box"><h3>Real-time metrics</h3><p>Host and per-project CPU, memory, disk and containers, streamed over Server-Sent Events.</p></div>
+<div class="box"><h3>Multi-user</h3><p>Admin and Viewer roles, sessions, audit trail with CSV export. English and French UI.</p></div>
+</div>
+
+<h2 id="architecture">Architecture</h2>
+<p>Two containers with strictly separated privileges.</p>
+<div class="arch">
+<div class="node sm">Browser</div><div class="link"><span>HTTPS</span></div>
+<div class="node sm">ddev-router</div><div class="link"><span>Only exposed path</span></div>
+<div class="node"><h3>web</h3><p>Unprivileged, no Docker socket</p><ul><li>nginx</li><li>React</li><li>FastAPI</li><li>SQLite</li></ul></div>
+<div class="link"><span>HTTP over Unix socket + token</span></div>
+<div class="node agent"><h3>hub-agent</h3><p>Privileged, no ports, no routing labels</p><ul><li>Closed command list</li></ul></div>
+<div class="link"><span>Controls</span></div>
+<div class="node host"><ul><li>Docker socket</li><li>ddev CLI</li><li>~/.ddev (ro)</li><li>Project root (rw)</li><li>Host /proc and /</li></ul></div>
+</div>
+<p>The agent exposes a closed command list: health, system info, project state, start/stop/restart, logs, event stream and rescan. Each request carries <code>X-Hub-Agent-Token</code>.</p>
+
+<h2 id="security">Security model</h2>
+<div class="scroll"><table>
+<tr><th>Surface</th><th>Control</th></tr>
+<tr><td>Web container</td><td>No Docker socket, no ddev CLI, no project directories</td></tr>
+<tr><td>Command execution</td><td><code>asyncio.create_subprocess_exec</code> with argument lists, never a shell</td></tr>
+<tr><td>Project names</td><td>Regex validated and checked against the DDEV registry</td></tr>
+<tr><td>Sessions</td><td>HttpOnly, SameSite=Strict cookie and double-submit CSRF token</td></tr>
+<tr><td>Authentication</td><td>argon2id hashing, rate-limited logins</td></tr>
+<tr><td>Network</td><td>nginx allowlist through <code>HUB_ALLOWED_IPS</code></td></tr>
+</table></div>
+<p><strong>Trust boundary:</strong> manage trusted projects only. <code>ddev start</code> runs project hooks, and Docker socket access is equivalent to host root. Keep the hub behind a VPN and set <code>HUB_ALLOWED_IPS</code>: when empty, no IP filtering applies.</p>
+
+<h2 id="install">Install</h2>
+<p>Requires DDEV 1.24+ and Docker, on macOS, Linux or Windows through WSL2.</p>
+<pre>git clone https://github.com/morgannc/ddev-hub.git
+cd ddev-hub
+cp .ddev/.env.example .ddev/.env   <i># adjust to your host</i>
+ddev start
+ddev hub-adduser you@example.com --admin
+ddev hub-build</pre>
+<p>Then open <code>https://ddev-hub.ddev.site</code>.</p>
+
+<h2>Quality</h2>
+<p><code>ddev hub-test</code> runs ruff, mypy strict, pytest, frontend lint, typecheck and vitest. Python coverage must stay at 70% or more. Playwright covers end-to-end scenarios against an isolated test project.</p>
+
+<h2>Documentation</h2>
+<p><a href="https://github.com/morgannc/ddev-hub/blob/main/docs/ARCHITECTURE.md">Architecture</a>, <a href="https://github.com/morgannc/ddev-hub/blob/main/docs/API.md">Web API</a>, <a href="https://github.com/morgannc/ddev-hub/blob/main/docs/AGENT_API.md">Agent API</a>, <a href="https://github.com/morgannc/ddev-hub/blob/main/docs/TESTING.md">Testing</a> and <a href="https://github.com/morgannc/ddev-hub/blob/main/CONTRIBUTING.md">Contributing</a>.</p>
+</main>
+<footer><span>Developed and maintained with the support of Adimeo</span><a href="https://www.adimeo.com"><img src="assets/adimeo-logo.png" alt="Adimeo"></a></footer>
+<script>
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+if(!calm&&'IntersectionObserver' in window){
+ document.documentElement.classList.add('js');
+ const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('on');io.unobserve(e.target)}}),{threshold:.1});
+ document.querySelectorAll('h2,.grid,.scroll,pre,.arch').forEach(el=>{el.classList.add('r');io.observe(el)});
+}
+document.querySelectorAll('.box').forEach(b=>b.onpointermove=e=>{const r=b.getBoundingClientRect();b.style.setProperty('--x',e.clientX-r.left+'px');b.style.setProperty('--y',e.clientY-r.top+'px')});
+const s=document.querySelector('.shot');
+if(!calm){s.onpointermove=e=>{const r=s.getBoundingClientRect();s.style.setProperty('--ry',((e.clientX-r.left)/r.width-.5)*8+'deg');s.style.setProperty('--rx',(.5-(e.clientY-r.top)/r.height)*8+'deg')};
+s.onpointerleave=()=>{s.style.removeProperty('--rx');s.style.removeProperty('--ry')};}
+const pre=document.querySelector('#install ~ pre'),cmd=pre.textContent.replace(/ *#.*$/gm,''),c=document.createElement('button');
+c.className='copy';c.textContent='Copy';
+c.onclick=()=>navigator.clipboard.writeText(cmd).then(()=>c.textContent='Copied');
+pre.append(c);
+</script>
+</body>
+</html>
